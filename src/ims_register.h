@@ -36,12 +36,17 @@ struct ImsRegConfig {
     std::string user_agent;
     // sec-agree with IMS IPsec (TS 33.203, RFC 3329) on our SIP port.
     bool sec_agree = false;
-    uint16_t sec_port = 5060;
+    uint16_t sec_port = 5060;    // protected client port (and server port)
+    uint16_t sec_port_s = 0;     // protected server port, if not sec_port;
+                                 // the REGISTER Contact then carries it
+    bool sec_null = true;        // offer and accept ealg=null
     std::string sec_proto = "udp";
     // Called when outbound() / security_verify() change.
     std::function<void()> on_route_change;
     // Called when preferred_identity() changes.
     std::function<void()> on_identity_change;
+    // Called on each 2xx (true) and failure (false, with why).
+    std::function<void(bool, const char*)> on_state;
 };
 
 class ImsRegistration {
@@ -78,6 +83,8 @@ class ImsRegistration {
     const std::vector<std::string>& service_route() const {
         return service_route_;
     }
+    // Our address as the last REGISTER went out (port: the client port).
+    const struct sa& local_addr() const { return local_; }
 
    private:
     struct Challenge {
@@ -99,6 +106,9 @@ class ImsRegistration {
     void new_spis();
     void new_dialog();
     void set_route(const std::string& route);
+    uint16_t server_port() const {
+        return cfg_.sec_port_s ? cfg_.sec_port_s : cfg_.sec_port;
+    }
     void drop_ipsec();
     void on_response(int err, const struct sip_msg* msg);
     void on_ok(const struct sip_msg* msg);

@@ -1,11 +1,20 @@
-// ip xfrm implementation of IpsecSet, included by ipsec.cpp on Linux (and
-// macOS, where it builds but has nothing to talk to). Not built on its own.
+// ip xfrm implementation of IpsecSet, included by ipsec.cpp on Linux unless
+// built with NEKOIMS_IPSEC_PFKEY (ipsec_unix.cpp). Not built on its own.
 //
 // This is a temporary IPsec implementation for carriers which require
 // sec-agree on IMS registration. It shells out to `ip xfrm` in the current
 // netns; see ipsec.h for the XFRM interface (link netns) details.
 
 #include <sys/wait.h>
+
+#if defined(__ANDROID__)
+// On Android these are the root-mode backend, IpsecSet::xfrm_*, and the
+// commands go to the app's root helper (the app itself isn't root).
+#include "android/bridge.h"
+#define NEKOIMS_XFRM(f) xfrm_##f
+#else
+#define NEKOIMS_XFRM(f) f
+#endif
 
 namespace nekoims {
 
@@ -29,20 +38,35 @@ std::string hex(const std::vector<uint8_t>& v) {
     return s;
 }
 
+#if defined(__ANDROID__)
+// Android's IWLAN XFRM interfaces (ipsecN) are in the same netns.
+const char kLinkNetns[] = "";
+#else
 const char kLinkNetns[] = "nsenter --net=/proc/1/ns/net ";
+#endif
 
-// Runs `ip <args>` (in the link netns if link); returns its exit status,
-// output in out.
-int ip(const std::string& args, std::string& out, bool link = false) {
+// Runs a shell command line; its exit status (-1 if it couldn't run), and
+// its output (stdout only: add 2>&1 for stderr) in out.
+int sh(const std::string& cmd, std::string& out) {
     out.clear();
-    const std::string cmd =
-        std::string(link ? kLinkNetns : "") + "ip " + args + " 2>&1";
+#if defined(__ANDROID__)
+    int st = -1;
+    return android::root_shell(cmd, st, out) ? st : -1;
+#else
     FILE* f = popen(cmd.c_str(), "r");
     if (!f) return -1;
     char buf[512];
     while (fgets(buf, sizeof(buf), f)) out += buf;
     const int st = pclose(f);
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+#endif
+}
+
+// Runs `ip <args>` (in the link netns if link); returns its exit status,
+// output in out.
+int ip(const std::string& args, std::string& out, bool link = false) {
+    return sh(std::string(link ? kLinkNetns : "") + "ip " + args + " 2>&1",
+              out);
 }
 
 bool ip_ok(const std::string& args, std::string& why, bool link = false) {
@@ -79,17 +103,18 @@ std::string host_prefix(const std::string& addr) {
 
 }  // namespace
 
-// TS 33.203 7.1: the UE's SAs, with u = us (one port), p = the P-CSCF:
-//   out  u -> p:port_s  SPI p.spi_s      in  p:port_s -> u  SPI our spi_c
-//   out  u -> p:port_c  SPI p.spi_c      in  p:port_c -> u  SPI our spi_s
+// TS 33.203 7.1: the UE's SAs, with u = us, p = the P-CSCF:
+//   out  u:port_c -> p:port_s  SPI p.spi_s   in  p:port_s -> u:port_c  SPI our spi_c
+//   out  u:port_s -> p:port_c  SPI p.spi_c   in  p:port_c -> u:port_s  SPI our spi_s
+// (main.cpp gives one port for both, see ipsec.h)
 // Keys (Annex I): hmac-md5-96 IK, hmac-sha-1-96 IK || 32 zero bits,
 // aes-cbc CK.
-bool IpsecSet::install(const std::string& local, const std::string& remote,
-                       uint16_t port, uint32_t spi_c,
+bool IpsecSet::NEKOIMS_XFRM(install)(const std::string& local, const std::string& remote,
+                       uint16_t port_c, uint16_t port_s, uint32_t spi_c,
                        uint32_t spi_s, const SecMech& server,
                        const std::vector<uint8_t>& ck,
                        const std::vector<uint8_t>& ik, std::string& why) {
-    remove();
+    NEKOIMS_XFRM(remove)();
 
     if (ik.size() != 16 || (server.ealg == "aes-cbc" && ck.size() != 16)) {
         why = "AKA gave no 128-bit CK/IK";
@@ -108,16 +133,19 @@ bool IpsecSet::install(const std::string& local, const std::string& remote,
                                 ? "enc 'cbc(aes)' " + hex(ck)
                                 : std::string("enc 'ecb(cipher_null)' ''");
 
+    // Our client port talks to the P-CSCF's server port, our server port
+    // to its client port.
     struct Sa {
         bool out;
         uint16_t rport;
         uint32_t spi;
+        uint16_t lport;
     };
     const Sa sas[4] = {
-        {true, server.port_s, server.spi_s},
-        {false, server.port_s, spi_c},
-        {true, server.port_c, server.spi_c},
-        {false, server.port_c, spi_s},
+        {true, server.port_s, server.spi_s, port_c},
+        {false, server.port_s, spi_c, port_c},
+        {true, server.port_c, server.spi_c, port_s},
+        {false, server.port_c, spi_s, port_s},
     };
     const std::string if_id = xfrm_if_id(local);
 
@@ -131,8 +159,8 @@ bool IpsecSet::install(const std::string& local, const std::string& remote,
         const uint32_t reqid = kReqidBase + (g_next_reqid++ % kReqidSpan);
         const std::string& src = sa.out ? local : remote;
         const std::string& dst = sa.out ? remote : local;
-        const unsigned sport = sa.out ? port : sa.rport;
-        const unsigned dport = sa.out ? sa.rport : port;
+        const unsigned sport = sa.out ? sa.lport : sa.rport;
+        const unsigned dport = sa.out ? sa.rport : sa.lport;
         char spi[16], ports[48], inport[24];
         re_snprintf(spi, sizeof(spi), "0x%08x", sa.spi);
         re_snprintf(ports, sizeof(ports), "sport %u dport %u", sport, dport);
@@ -148,7 +176,7 @@ bool IpsecSet::install(const std::string& local, const std::string& remote,
         // with the interface's if_id; the SPI lookup on input ignores it.
         if (!sa.out && !if_id.empty()) state << " " << if_id;
         if (!ip_ok(state.str(), why)) {
-            remove();
+            NEKOIMS_XFRM(remove)();
             return false;
         }
         reqids_.push_back(reqid);
@@ -168,7 +196,7 @@ bool IpsecSet::install(const std::string& local, const std::string& remote,
                 << " proto esp mode transport";
             if (sa.out) pol << " reqid " << reqid;
             if (!ip_ok(pol.str(), why)) {
-                remove();
+                NEKOIMS_XFRM(remove)();
                 return false;
             }
             policies_.push_back(sel.str());
@@ -191,7 +219,7 @@ bool IpsecSet::install(const std::string& local, const std::string& remote,
                      << " proto esp mode transport";
                 if (!ip_ok(lpol.str(), why, true)) {
                     why += " (in the XFRM interface's link netns)";
-                    remove();
+                    NEKOIMS_XFRM(remove)();
                     return false;
                 }
                 link_policies_.push_back(lsel);
@@ -201,14 +229,14 @@ bool IpsecSet::install(const std::string& local, const std::string& remote,
 
     info("ipsec: SAs up, %s/%s, %s:%u <-> %s:%u/%u, SPIs out 0x%08x/0x%08x "
          "in 0x%08x/0x%08x%s%s\n",
-         server.alg.c_str(), server.ealg.c_str(), local.c_str(), port,
+         server.alg.c_str(), server.ealg.c_str(), local.c_str(), port_c,
          remote.c_str(), server.port_s, server.port_c, server.spi_s,
          server.spi_c, spi_c, spi_s, if_id.empty() ? "" : ", link netns ",
          if_id.c_str());
     return true;
 }
 
-void IpsecSet::remove() {
+void IpsecSet::NEKOIMS_XFRM(remove)() {
     std::string out;
     for (size_t i = 0; i < policies_.size(); ++i)
         ip("xfrm policy delete " + policies_[i], out);
@@ -224,7 +252,7 @@ void IpsecSet::remove() {
     reqids_.clear();
 }
 
-std::string IpsecSet::stats() const {
+std::string IpsecSet::NEKOIMS_XFRM(stats)() const {
     std::string res;
     char r[16];
     for (size_t i = 0; i < reqids_.size(); ++i) {
@@ -248,20 +276,23 @@ std::string IpsecSet::stats() const {
     // Here and in the link netns: behind an XFRM interface, inbound policy
     // drops of our packets are counted there.
     for (int link = 0; link < 2; ++link) {
-        FILE* f = popen((std::string(link ? kLinkNetns : "") +
-                         "cat /proc/net/xfrm_stat 2>/dev/null")
-                            .c_str(),
-                        "r");
-        if (!f) continue;
-        char buf[128];
+#if defined(__ANDROID__)
+        if (link) continue;  // the same netns
+#endif
+        std::string xs;
+        if (sh(std::string(link ? kLinkNetns : "") +
+                   "cat /proc/net/xfrm_stat 2>/dev/null",
+               xs) < 0)
+            continue;
+        std::stringstream xl(xs);
+        std::string l;
         std::string nz;
-        while (std::fgets(buf, sizeof(buf), f)) {
+        while (std::getline(xl, l)) {
             char name[64];
             unsigned long v = 0;
-            if (std::sscanf(buf, "%63s %lu", name, &v) == 2 && v)
+            if (std::sscanf(l.c_str(), "%63s %lu", name, &v) == 2 && v)
                 nz += std::string(" ") + name + "=" + std::to_string(v);
         }
-        pclose(f);
         res += std::string(link ? "  xfrm_stat (link netns):" : "  xfrm_stat:") +
                (nz.empty() ? std::string(" all zero") : nz) + "\n";
     }
@@ -305,7 +336,7 @@ std::string IpsecSet::stats() const {
     return res;
 }
 
-void IpsecSet::forget_shared(const IpsecSet& other) {
+void IpsecSet::NEKOIMS_XFRM(forget_shared)(const IpsecSet& other) {
     for (size_t i = 0; i < policies_.size();) {
         bool shared = false;
         for (size_t j = 0; j < other.policies_.size(); ++j)
@@ -317,10 +348,13 @@ void IpsecSet::forget_shared(const IpsecSet& other) {
     }
 }
 
-void IpsecSet::flush_stale() {
+void IpsecSet::NEKOIMS_XFRM(flush_stale)() {
     char prio[24];
     re_snprintf(prio, sizeof(prio), " priority %u ", kPriority);
     for (int link = 0; link < 2; ++link) {
+#if defined(__ANDROID__)
+        if (link) continue;  // the same netns
+#endif
         std::string out;
         if (ip("-o xfrm policy list", out, link)) continue;
         std::stringstream lines(out);
@@ -345,12 +379,17 @@ void IpsecSet::flush_stale() {
             ip("xfrm policy delete " + del, ignored, link);
         }
     }
-    std::string out;
-    char r[16];
+    // One shell for all of them (on Android each is a root helper round
+    // trip).
+    std::string cmd;
+    char r[64];
     for (uint32_t i = 0; i < kReqidSpan; ++i) {
-        re_snprintf(r, sizeof(r), "%u", kReqidBase + i);
-        ip(std::string("xfrm state deleteall reqid ") + r, out);
+        re_snprintf(r, sizeof(r), "ip xfrm state deleteall reqid %u 2>/dev/null; ",
+                    kReqidBase + i);
+        cmd += r;
     }
+    std::string out;
+    sh(cmd + "true", out);
 }
 
 }  // namespace nekoims

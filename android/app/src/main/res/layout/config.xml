@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:fitsSystemWindows="true">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:padding="16dp">
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="@string/config_help" />
+        <EditText android:id="@+id/overrides" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:minLines="6"
+            android:gravity="top|start" android:fontFamily="monospace" android:textSize="13sp"
+            android:inputType="textMultiLine|textNoSuggestions"
+            android:importantForAutofill="no" android:hint="@string/config_hint" />
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="horizontal">
+            <Button android:id="@+id/save" android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="wrap_content" android:text="@string/config_save" />
+            <Button android:id="@+id/revert" android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="wrap_content" android:text="@string/config_revert" />
+            <Button android:id="@+id/clear" android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="wrap_content" android:text="@string/config_clear" />
+        </LinearLayout>
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingTop="16dp" android:textStyle="bold"
+            android:text="@string/config_generated" />
+        <TextView android:id="@+id/generated" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:fontFamily="monospace"
+            android:textSize="12sp" android:textIsSelectable="true" />
+    </LinearLayout>
+</ScrollView>

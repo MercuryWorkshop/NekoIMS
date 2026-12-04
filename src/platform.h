@@ -7,6 +7,7 @@ enum class Platform {
     Windows,
     Linux,
     Darwin,
+    Android,
 };
 #ifdef _WIN32
 constexpr Platform kPlatform = Platform::Windows;
@@ -21,6 +22,14 @@ const char* const kAudioModule = "coreaudio";
 const char* const kConsoleModule = "stdio";
 const char* const kDefaultAudioDevice = "default";
 const char* const kDefaultSimcardServer = "unix:/run/nekoims/simcard.sock";
+#elif defined(__ANDROID__)
+// The app (android/app) drives NekoIMS over JNI: no console, the SIM and
+// the IMS network come from it.
+constexpr Platform kPlatform = Platform::Android;
+const char* const kAudioModule = "aaudio";
+const char* const kConsoleModule = "";
+const char* const kDefaultAudioDevice = "";
+const char* const kDefaultSimcardServer = "android:";
 #else
 constexpr Platform kPlatform = Platform::Linux;
 const char* const kAudioModule = "alsa";

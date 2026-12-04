@@ -254,7 +254,9 @@ int ImsRegistration::send_register(const std::string& authorization) {
                 "Require: sec-agree\r\n"
                 "Proxy-Require: sec-agree\r\n"
                 "Security-Client: " +
-                security_client(spi_c_, spi_s_, cfg_.sec_port) + "\r\n";
+                security_client(spi_c_, spi_s_, cfg_.sec_port, server_port(),
+                                cfg_.sec_null) +
+                "\r\n";
         if (!security_verify_.empty())
             hdrs += "Security-Verify: " + security_verify_ + "\r\n";
     }
@@ -290,8 +292,13 @@ int ImsRegistration::send_handler(enum sip_transp tp, struct sa* src,
     (void)contp;
 
     self->local_ = *src;
+    // With a server port of its own, requests from the P-CSCF go there
+    // (TS 24.229 5.1.1.2.1), not to the client port we send from.
+    struct sa contact = *src;
+    if (self->cfg_.sec_agree && self->cfg_.sec_port_s)
+        sa_set_port(&contact, self->cfg_.sec_port_s);
     return mbuf_printf(mb, "Contact: <sip:%s@%J%s>%s\r\n",
-                       self->cfg_.contact_user.c_str(), src,
+                       self->cfg_.contact_user.c_str(), &contact,
                        sip_transp_param(tp), self->cfg_.contact_params.c_str());
 }
 
@@ -385,6 +392,7 @@ void ImsRegistration::on_ok(const struct sip_msg* msg) {
 
     info("ims: REGISTERED (%u %r), expires %u s\n", msg->scode, &msg->reason,
          granted);
+    if (cfg_.on_state) cfg_.on_state(true, "");
     for (size_t i = 0; i < service_route_.size(); ++i)
         info("ims: Service-Route: %s\n", service_route_[i].c_str());
 
@@ -439,7 +447,8 @@ void ImsRegistration::on_challenge(const struct sip_msg* msg) {
             security_verify_ += pl_str(h->val);
         }
         have_server_ =
-            pick_security(parse_security(security_verify_), server_);
+            pick_security(parse_security(security_verify_), server_,
+                          cfg_.sec_null);
         server_addr_ = msg->src;
         if (security_verify_.empty())
             warning("ims: sec-agree: 401 has no Security-Server\n");
@@ -593,7 +602,7 @@ void ImsRegistration::on_aka(AkaJob* job) {
         re_snprintf(rip, sizeof(rip), "%j", &server_addr_);
         std::string why;
         pending_.reset(new IpsecSet);
-        if (!pending_->install(lip, rip, cfg_.sec_port, spi_c_,
+        if (!pending_->install(lip, rip, cfg_.sec_port, server_port(), spi_c_,
                                spi_s_, server_, r.ck, r.ik, why)) {
             pending_.reset();
             warning("ims: ipsec: %s\n", why.c_str());
@@ -642,6 +651,7 @@ void ImsRegistration::fail(const char* why) {
     ++retry_count_;
 
     warning("ims: registration failed (%s), retrying in %u s\n", why, delay);
+    if (cfg_.on_state) cfg_.on_state(false, why);
     tmr_start(&tmr_, delay * 1000ULL, timer_handler, this);
 }
 

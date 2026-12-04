@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NekoIMS</string>
+    <string name="start">Start</string>
+    <string name="stop">Stop</string>
+    <string name="accounts">Calling accounts</string>
+    <string name="config_menu">Config overrides…</string>
+    <string name="config_title">Config overrides</string>
+    <string name="config_help">Keys here replace the generated nekoims.json\'s values (carrier bundle, SIM and network) when NekoIMS starts. For example: \"transport\", \"pcscf\", \"pcscf_port\", \"sec_agree\", \"p_access_network_info\", \"audio_codecs\", \"user_agent\", \"expires\", and \"ipsec\": \"auto\", \"ipsecmanager\" or \"xfrm\" (root mode: IPsec by ip xfrm, for kernels where Android\'s IpSecManager fails).</string>
+    <string name="config_hint">{ \"transport\": \"tcp\" }</string>
+    <string name="config_save">Save</string>
+    <string name="config_revert">Revert</string>
+    <string name="config_clear">Clear</string>
+    <string name="config_clear_confirm">Remove all overrides?</string>
+    <string name="config_cleared">Overrides removed.</string>
+    <string name="config_saved">Saved %1$d override(s).</string>
+    <string name="config_invalid">Not valid JSON</string>
+    <string name="config_restart_ask">They apply when NekoIMS starts. Restart it now? An active call would drop.</string>
+    <string name="config_restart">Restart</string>
+    <string name="config_later">Later</string>
+    <string name="config_restarting">Restarting NekoIMS…</string>
+    <string name="config_generated">Last generated config (nekoims.json)</string>
+    <string name="config_none_yet">Not generated yet: start NekoIMS once.</string>
+    <string name="log_menu">Share log…</string>
+    <string name="log_share">Share NekoIMS log</string>
+    <string name="log_collecting">Collecting the log…</string>
+</resources>

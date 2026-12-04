@@ -23,6 +23,9 @@
 
 #include "b2bua.h"
 #include "netns.h"
+#ifdef __ANDROID__
+#include "android/bridge.h"
+#endif
 #include "ims_register.h"
 #include "simcard_client.h"
 #include "sms.h"
@@ -42,6 +45,7 @@ struct Settings {
     std::string transport = "udp";
     std::string ifname;        // tunnel interface (optional)
     bool sec_agree = false;  // IMS IPsec, see ImsRegConfig
+    std::string ipsec = "auto";  // Android: auto, ipsecmanager or xfrm (ipsec.h)
     // IMS leg codecs. baresip's AMR encoder ignores mode-set and sends
     // AMR-WB mode 8 / AMR MR122, so a network that restricts AMR modes (AT&T
     // in incoming offers) needs them left out, e.g. "PCMU": answers follow
@@ -50,6 +54,9 @@ struct Settings {
     std::string aka_app = "isim";  // SIM application for IMS AKA
     std::string sip_listen;    // optional, overrides sip_port
     unsigned sip_port = 5060;  // local SIP port on every address
+    // sec-agree protected server port; 0: sip_port too (one port), except
+    // on Android, where it must differ (ipsec.h) and defaults to sip_port+1
+    unsigned sip_port_s = 0;
     std::string simcard_server = kDefaultSimcardServer;
     std::string imei;  // for +sip.instance (TS 24.229 5.1.1.2.1)
     std::string user_agent = "NekoIMS/" NEKOIMS_VERSION;
@@ -159,6 +166,7 @@ bool load_settings(const std::string& path, Settings& out) {
         out.ifname = j.value("interface", out.ifname);
         out.sip_listen = j.value("sip_listen", out.sip_listen);
         out.sip_port = j.value("sip_port", out.sip_port);
+        out.sip_port_s = j.value("sip_port_s", out.sip_port_s);
         out.simcard_server = j.value("simcard_server", out.simcard_server);
         out.imei = j.value("imei", out.imei);
         out.user_agent = j.value("user_agent", out.user_agent);
@@ -172,6 +180,7 @@ bool load_settings(const std::string& path, Settings& out) {
         out.httpd = j.value("httpd", out.httpd);
         out.http_listen = j.value("http_listen", out.http_listen);
         out.sec_agree = j.value("sec_agree", out.sec_agree);
+        out.ipsec = j.value("ipsec", out.ipsec);
         out.aka_app = j.value("aka_app", out.aka_app);
         out.audio_codecs = j.value("audio_codecs", out.audio_codecs);
         if (out.aka_app != "isim" && out.aka_app != "usim") {
@@ -237,7 +246,7 @@ bool load_settings(const std::string& path, Settings& out) {
     // ipsec_windows.cpp has no SAs to install, so REGISTER could only fail
     if (out.sec_agree && kPlatform == Platform::Windows) {
         std::fprintf(stderr, "nekoims: %s: sec_agree (IMS IPsec, needed by "
-                     "this carrier) is only implemented on Linux\n",
+                     "this carrier) is not implemented on Windows\n",
                      path.c_str());
         return false;
     }
@@ -337,7 +346,9 @@ std::string baresip_config(const Settings& s) {
     // they're statically linked in. The module.so declarations are still
     // necessary for baresip to use them, though. B2BUA mode is headless: the
     // menu would accept, answer and ring calls on its own.
-    if (!s.b2bua)
+    if (!s.b2bua && !*kConsoleModule)  // Android: calls come over JNI
+        c << "module\t" << kAudioModule << ".so\n";
+    else if (!s.b2bua)
         c << "module\t" << kConsoleModule << ".so\n"
           << "module\tmenu.so\n"
           << "module\t" << kAudioModule << ".so\n";
@@ -461,6 +472,14 @@ void uag_exit_handler(void* arg) {
         re_cancel();
 }
 
+// Deregister and leave re_main; on the libre thread.
+void request_stop() {
+    if (g_reg)
+        g_reg->stop(reg_stopped, NULL);
+    else
+        re_cancel();
+}
+
 void signal_handler(int sig) {
     static bool term = false;
 
@@ -473,15 +492,20 @@ void signal_handler(int sig) {
     term = true;
     info("nekoims: terminated by signal %d\n", sig);
 
-    if (g_reg)
-        g_reg->stop(reg_stopped, NULL);
-    else
-        re_cancel();
+    request_stop();
 }
 
 }  // namespace
 
+#ifdef NEKOIMS_LIBRARY
+// For the Android app (src/android/jni.cpp), which runs nekoims_main() on a
+// thread of its own and stops it from another (inside re_thread_enter()).
+void nekoims_request_stop() { request_stop(); }
+
+int nekoims_main(int argc, char* argv[]) {
+#else
 int main(int argc, char* argv[]) {
+#endif
     std::string config_path = default_config_path();
     const std::string pcscf_path = pcscf_file();
     bool verbose = false;
@@ -509,7 +533,7 @@ int main(int argc, char* argv[]) {
     // Keep logs live when piped (e.g. to tee); stdbuf can't reach a
     // static binary. The MSVC CRT has no line buffering (_IOLBF means full
     // buffering and rejects size 0), so go unbuffered there.
-    if (kPlatform == Platform::Linux) {
+    if (kPlatform == Platform::Linux || kPlatform == Platform::Android) {
         std::setvbuf(stdout, NULL, _IOLBF, 0);
     } else if (kPlatform == Platform::Windows) {
         std::setvbuf(stdout, NULL, _IONBF, 0);
@@ -588,7 +612,27 @@ int main(int argc, char* argv[]) {
     rc.sec_agree = settings.sec_agree;
     rc.aka_app = settings.aka_app;
     rc.sec_port = uint16_t(settings.sip_port);
+    rc.sec_port_s = uint16_t(settings.sip_port_s);
     rc.sec_proto = settings.transport;
+#ifdef __ANDROID__
+    // Sockets carry the SAs here: the server port needs sockets of its own
+    // (opened after ua_init() below), and ealg=null only if the platform
+    // can install it.
+    if (!rc.sec_port_s || rc.sec_port_s == rc.sec_port)
+        rc.sec_port_s = uint16_t(settings.sip_port + 1);
+    nekoims::ipsec_set_backend(settings.ipsec);
+    rc.sec_null = nekoims::ipsec_uses_xfrm() ||
+                  nekoims::android::ipsec_null_supported();
+    if (settings.sec_agree && settings.ipsec != "auto")
+        info("nekoims: sec_agree: IPsec by %s\n", settings.ipsec.c_str());
+    // A protected REGISTER (Authorization, Security-Verify, ESP) is past
+    // 1300 bytes, so RFC 3261 18.1.1 wants TCP, and IMS PDNs (AT&T: MTU
+    // 1430) drop it as UDP, whole or in fragments.
+    if (settings.sec_agree && settings.transport == "udp") {
+        info("nekoims: sec_agree: protected requests go over TCP\n");
+        rc.sec_proto = "tcp";
+    }
+#endif
     if (settings.sec_agree && !settings.sip_listen.empty())
         warning("nekoims: sec_agree uses sip_port %u for its SAs; make sure "
                 "sip_listen listens there\n", settings.sip_port);
@@ -712,6 +756,30 @@ int main(int argc, char* argv[]) {
     }
 
     uag_set_exit_handler(uag_exit_handler, NULL);
+
+#ifdef __ANDROID__
+    // The protected server port: UDP and TCP on the IMS address, after the
+    // client port's sockets so libre keeps sending requests from those.
+    if (settings.sec_agree) {
+        struct sa pcscf, ims;
+        if (sa_set_str(&pcscf, settings.pcscf.c_str(), settings.pcscf_port) ||
+            net_dst_source_addr_get(&pcscf, &ims)) {
+            warning("nekoims: sec_agree: no route to the P-CSCF %s\n",
+                    settings.pcscf.c_str());
+            err = EHOSTUNREACH;
+            goto out;
+        }
+        sa_set_port(&ims, rc.sec_port_s);
+        err = sip_transp_add(uag_sip(), SIP_TRANSP_UDP, &ims);
+        if (!err) err = sip_transp_add(uag_sip(), SIP_TRANSP_TCP, &ims);
+        if (err) {
+            warning("nekoims: sec_agree: cannot listen on %J: %m\n", &ims, err);
+            goto out;
+        }
+        info("nekoims: sec_agree: protected ports %u (client) and %u "
+             "(server)\n", rc.sec_port, rc.sec_port_s);
+    }
+#endif
 
     // b2bua.netns: the external UA's SIP sockets, opened in its namespace.
     // The address is also given to baresip for picking media addresses,
@@ -860,9 +928,27 @@ int main(int argc, char* argv[]) {
     // With sec-agree, calls follow REGISTER to the P-CSCF's protected port
     // and carry Security-Verify (TS 24.229 5.1.2A.1.1).
     if (rc.sec_agree) {
-        rc.on_route_change = [ua]() {
+        const uint16_t port_s = rc.sec_port_s;
+        const std::string cuser = rc.contact_user;
+        rc.on_route_change = [ua, port_s, cuser]() {
             if (!g_reg) return;
             account_set_outbound(ua_account(ua), g_reg->outbound().c_str(), 0);
+            // With a server port of its own, dialogs' Contact carries it
+            // too (TS 24.229 5.1.2A.1.1); baresip uses the public GRUU
+            // verbatim, and NekoIMS never registers through baresip.
+            if (port_s) {
+                char contact[160] = "";
+                struct sa a = g_reg->local_addr();
+                if (!g_reg->security_verify().empty() &&
+                    sa_isset(&a, SA_ADDR)) {
+                    sa_set_port(&a, port_s);
+                    re_snprintf(contact, sizeof(contact), "sip:%s@%J",
+                                cuser.c_str(), &a);
+                }
+                struct pl pl;
+                pl_set_str(&pl, contact);
+                ua_pub_gruu_set(ua, &pl);
+            }
             const char* names[] = {"Security-Verify", "Require",
                                    "Proxy-Require"};
             for (size_t i = 0; i < 3; ++i) {
@@ -901,9 +987,19 @@ int main(int argc, char* argv[]) {
         }
     };
 
+#ifdef __ANDROID__
+    rc.on_state = [](bool up, const char* why) {
+        nekoims::android::registration(up, why ? why : "");
+    };
+#endif
+
     reg.reset(new nekoims::ImsRegistration(uag_sip(), rc, sim));
     g_reg = reg.get();
     if (sms) sms->set_ims(reg.get(), ua);
+
+#ifdef __ANDROID__
+    nekoims::android::started(ua);
+#endif
 
     err = reg->start();
     if (err) {
@@ -911,9 +1007,13 @@ int main(int argc, char* argv[]) {
         goto out;
     }
 
-    err = re_main(signal_handler);
+    // Signals belong to the app's runtime on Android.
+    err = re_main(kPlatform == Platform::Android ? NULL : signal_handler);
 
 out:
+#ifdef __ANDROID__
+    nekoims::android::stopping();
+#endif
     g_reg = nullptr;
     sms.reset();
     reg.reset();

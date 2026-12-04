@@ -18,7 +18,15 @@ option(NEKOIMS_FULLY_STATIC "Link libc and libstdc++ statically too (-static)" O
 if(APPLE)
   set(NEKOIMS_FULLY_STATIC OFF CACHE BOOL "Linking libc and libstdc++ statically is not supported on macOS" FORCE)
 endif()
+# Android: libnekoims.so for the app in android/ (JNI), built with the NDK's
+# toolchain file. See android/build-native.sh.
+if(ANDROID)
+  set(NEKOIMS_FULLY_STATIC OFF CACHE BOOL "An Android app loads NekoIMS as a shared library" FORCE)
+endif()
 option(NEKOIMS_WITH_PCSC "Build pcsc-lite client library for simcard-server" OFF)
+# Other Unixes always use PF_KEY; on Linux it can't follow an XFRM interface
+# (strongswan-dialer.py's ims0), which ip xfrm can.
+option(NEKOIMS_IPSEC_PFKEY "On Linux, install sec-agree IPsec through PF_KEYv2 (af_key) instead of ip xfrm" OFF)
 
 # MSVC has no -static; the equivalent is the static CRT (/MT), which has to
 # be chosen before any dependency target is created.
@@ -173,14 +181,27 @@ set(WB_VO_ENC_LIBRARY vo-amrwbenc    CACHE STRING "" FORCE)
 else()
 
 set(AMR_PREFIX "${CMAKE_BINARY_DIR}/_deps/amr-install")
+# Cross builds (the NDK) need the target triple on configure's command line
+# and on the compiler: NDK clang is one binary for every target.
+set(AMR_CC "${CMAKE_C_COMPILER}")
+set(AMR_CXX "${CMAKE_CXX_COMPILER}")
+set(AMR_HOST)
+if(CMAKE_C_COMPILER_TARGET)
+  set(AMR_CC "${CMAKE_C_COMPILER} --target=${CMAKE_C_COMPILER_TARGET}")
+  set(AMR_CXX "${CMAKE_CXX_COMPILER} --target=${CMAKE_CXX_COMPILER_TARGET}")
+endif()
+if(ANDROID)
+  set(AMR_HOST --host=${CMAKE_LIBRARY_ARCHITECTURE})
+endif()
 set(AMR_CONFIGURE_ARGS
   --prefix=${AMR_PREFIX}
   --libdir=${AMR_PREFIX}/lib
   --enable-static
   --disable-shared
   --with-pic
-  CC=${CMAKE_C_COMPILER}
-  CXX=${CMAKE_CXX_COMPILER}
+  ${AMR_HOST}
+  CC=${AMR_CC}
+  CXX=${AMR_CXX}
   AR=${CMAKE_AR}
   RANLIB=${CMAKE_RANLIB}
 )
@@ -226,7 +247,7 @@ endif()
 # hardware device such as plughw:0,0.
 #
 
-if(NOT WIN32 AND NOT APPLE)
+if(NOT WIN32 AND NOT APPLE AND NOT ANDROID)
 
 set(ALSA_PREFIX "${CMAKE_BINARY_DIR}/_deps/alsa-install")
 
@@ -269,9 +290,17 @@ set(LIBRE_BUILD_STATIC ON CACHE BOOL "" FORCE)
 set(USE_MBEDTLS ON CACHE BOOL "" FORCE)
 set(USE_OPENSSL OFF CACHE BOOL "" FORCE)
 
+# Local patches on top of the pinned release (patches/re/*.patch); see the
+# baresip ones below for the GIT_DIR trick.
+find_package(Git REQUIRED)
+file(GLOB RE_PATCHES "${CMAKE_CURRENT_SOURCE_DIR}/patches/re/*.patch")
+list(SORT RE_PATCHES)
+
 FetchContent_Declare(re
   URL https://github.com/baresip/re/archive/refs/tags/v${RE_VERSION}.tar.gz
   URL_HASH SHA256=${RE_SHA256}
+  PATCH_COMMAND ${CMAKE_COMMAND} -E env GIT_DIR=<SOURCE_DIR>/.nogit
+                ${GIT_EXECUTABLE} apply --verbose ${RE_PATCHES}
   EXCLUDE_FROM_ALL
 )
 FetchContent_MakeAvailable(re)
@@ -321,6 +350,9 @@ if(WIN32)
   set(NEKOIMS_PLATFORM_MODULES wasapi wincons)
 elseif(APPLE)
   set(NEKOIMS_PLATFORM_MODULES coreaudio stdio)
+elseif(ANDROID)
+  # No console: the app drives calls over JNI.
+  set(NEKOIMS_PLATFORM_MODULES aaudio)
 else()
   set(NEKOIMS_PLATFORM_MODULES alsa stdio)
 endif()
@@ -365,7 +397,7 @@ if(NOT WIN32)
   # TODO: figure out how to use native core audio amr codec on macos
   # (opencore works fine but it just feels wrong when its in core audio)
   add_dependencies(amr opencore_amr_ext vo_amrwbenc_ext)
-  if(NOT APPLE)
+  if(NOT APPLE AND NOT ANDROID)
     add_dependencies(alsa alsa_lib_ext)
   endif()
 endif()
@@ -420,7 +452,7 @@ endif()
 # NekoIMS
 #
 
-add_executable(nekoims
+set(NEKOIMS_SOURCES
   src/main.cpp
   src/netns.cpp
   src/b2bua.cpp
@@ -430,6 +462,25 @@ add_executable(nekoims
   src/sms.cpp
   src/sms_codec.cpp
 )
+
+if(ANDROID)
+  # Started from the app's service through JNI (src/android/jni.cpp); the
+  # SIM, the IMS network and IPsec come from the app (src/android/bridge.h).
+  add_library(nekoims SHARED ${NEKOIMS_SOURCES}
+    src/android/jni.cpp
+  )
+  target_compile_definitions(nekoims PRIVATE NEKOIMS_LIBRARY)
+  target_include_directories(nekoims PRIVATE src)
+  target_link_libraries(nekoims PRIVATE android log)
+  # 16 KiB pages (Android 15+ devices may use them); keep the static deps'
+  # symbols out of the .so's dynamic table.
+  target_link_options(nekoims PRIVATE
+    "LINKER:-z,max-page-size=16384"
+    "LINKER:--exclude-libs,ALL"
+  )
+else()
+  add_executable(nekoims ${NEKOIMS_SOURCES})
+endif()
 
 target_compile_definitions(nekoims PRIVATE
   NEKOIMS_VERSION="${PROJECT_VERSION}"
@@ -442,6 +493,10 @@ target_link_libraries(nekoims PRIVATE
   nlohmann_json::nlohmann_json
 )
 
+if(NEKOIMS_IPSEC_PFKEY)
+  target_compile_definitions(nekoims PRIVATE NEKOIMS_IPSEC_PFKEY)
+endif()
+
 if(NEKOIMS_WITH_PCSC)
   target_compile_definitions(nekoims PRIVATE NEKOIMS_WITH_PCSC)
   target_link_libraries(nekoims PRIVATE pcsclite)
@@ -451,10 +506,12 @@ if(APPLE)
   target_link_libraries(nekoims PRIVATE "-framework CoreAudio" "-framework AudioToolbox")
 elseif(MSVC)
   # Static CRT is selected by CMAKE_MSVC_RUNTIME_LIBRARY above.
+elseif(ANDROID)
+  # libc++ is linked statically by ANDROID_STL=c++_static.
 elseif(NEKOIMS_FULLY_STATIC)
   target_link_options(nekoims PRIVATE -static)
 else()
   target_link_options(nekoims PRIVATE -static-libgcc -static-libstdc++)
 endif()
 
-install(TARGETS nekoims RUNTIME DESTINATION bin)
+install(TARGETS nekoims RUNTIME DESTINATION bin LIBRARY DESTINATION lib)

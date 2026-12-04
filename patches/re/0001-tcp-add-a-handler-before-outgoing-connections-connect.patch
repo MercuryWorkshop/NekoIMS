@@ -1,0 +1,55 @@
+diff -ru a/include/re_tcp.h b/include/re_tcp.h
+--- a/include/re_tcp.h	2026-12-02 21:40:13
++++ b/include/re_tcp.h	2026-12-02 21:40:13
+@@ -86,6 +86,9 @@
+ 		tcp_conn_h *ch, void *arg);
+ int  tcp_connect(struct tcp_conn **tcp, const struct sa *peer,
+ 		 tcp_estab_h *eh, tcp_recv_h *rh, tcp_close_h *ch, void *arg);
++typedef int (tcp_conn_prepare_h)(re_sock_t fd, const struct sa *peer,
++				 void *arg);
++void tcp_set_conn_prepare_handler(tcp_conn_prepare_h *h, void *arg);
+ int  tcp_connect_bind(struct tcp_conn **tcp, const struct sa *peer,
+ 		tcp_estab_h *eh, tcp_recv_h *rh, tcp_close_h *ch,
+ 		const struct sa *local, void *arg);
+diff -ru a/src/tcp/tcp.c b/src/tcp/tcp.c
+--- a/src/tcp/tcp.c	2026-12-02 21:40:13
++++ b/src/tcp/tcp.c	2026-12-02 21:40:13
+@@ -98,7 +98,25 @@
+ 
+ static void tcp_recv_handler(int flags, void *arg);
+ 
++static tcp_conn_prepare_h *conn_prepare_h;
++static void *conn_prepare_arg;
+ 
++
++/**
++ * Set a handler called for every outgoing TCP connection's socket after it
++ * is bound and before it connects, e.g. to apply a per-socket IPsec policy
++ * that must cover the SYN
++ *
++ * @param h   Handler, or NULL
++ * @param arg Handler argument
++ */
++void tcp_set_conn_prepare_handler(tcp_conn_prepare_h *h, void *arg)
++{
++	conn_prepare_h   = h;
++	conn_prepare_arg = arg;
++}
++
++
+ static bool helper_estab_handler(int *err, bool active, void *arg)
+ {
+ 	(void)err;
+@@ -1051,6 +1069,12 @@
+ 	if (tc->fdc == RE_BAD_SOCK) {
+ 		DEBUG_WARNING("invalid fd\n");
+ 		return EBADF;
++	}
++
++	if (conn_prepare_h) {
++		err = conn_prepare_h(tc->fdc, peer, conn_prepare_arg);
++		if (err)
++			return err;
+ 	}
+ 
+ 	memset(&hints, 0, sizeof(hints));

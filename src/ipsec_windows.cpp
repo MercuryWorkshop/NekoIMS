@@ -8,10 +8,10 @@
 namespace nekoims {
 
 bool IpsecSet::install(const std::string&, const std::string&, uint16_t,
-                       uint32_t, uint32_t, const SecMech&,
+                       uint16_t, uint32_t, uint32_t, const SecMech&,
                        const std::vector<uint8_t>&,
                        const std::vector<uint8_t>&, std::string& why) {
-    why = "sec_agree IPsec is only implemented on Linux";
+    why = "sec_agree IPsec is not implemented on Windows";
     return false;
 }
 

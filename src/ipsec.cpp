@@ -1,12 +1,14 @@
 // IMS IPsec for sec-agree: the Security-Client/-Server/-Verify handling is
 // shared here, the SAs themselves are per platform (ipsec_linux.cpp,
-// ipsec_windows.cpp, included at the end).
+// ipsec_unix.cpp, ipsec_android.cpp, ipsec_windows.cpp, included at the
+// end; see ipsec.h).
 
 #include "ipsec.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 
 #include <re.h>
@@ -54,19 +56,21 @@ std::vector<SecMech> parse_security(const std::string& value) {
     return out;
 }
 
-bool pick_security(const std::vector<SecMech>& offers, SecMech& out) {
+bool pick_security(const std::vector<SecMech>& offers, SecMech& out,
+                   bool allow_null) {
     bool found = false;
     for (size_t i = 0; i < offers.size(); ++i) {
         const SecMech& m = offers[i];
         if (m.alg != "hmac-md5-96" && m.alg != "hmac-sha-1-96") continue;
-        if (m.ealg != "null" && m.ealg != "aes-cbc") continue;
+        if ((m.ealg != "null" || !allow_null) && m.ealg != "aes-cbc") continue;
         if (!m.spi_c || !m.spi_s || !m.port_c || !m.port_s) continue;
         if (!found || m.q > out.q) out = m, found = true;
     }
     return found;
 }
 
-std::string security_client(uint32_t spi_c, uint32_t spi_s, uint16_t port) {
+std::string security_client(uint32_t spi_c, uint32_t spi_s, uint16_t port_c,
+                            uint16_t port_s, bool allow_null) {
     static const char* const kOffers[][2] = {
         {"hmac-sha-1-96", "aes-cbc"},
         {"hmac-sha-1-96", "null"},
@@ -75,11 +79,13 @@ std::string security_client(uint32_t spi_c, uint32_t spi_s, uint16_t port) {
     };
     std::string s;
     for (size_t i = 0; i < sizeof(kOffers) / sizeof(kOffers[0]); ++i) {
+        if (!allow_null && !std::strcmp(kOffers[i][1], "null")) continue;
         char buf[160];
         re_snprintf(buf, sizeof(buf),
                     "ipsec-3gpp;alg=%s;ealg=%s;spi-c=%u;spi-s=%u;port-c=%u;"
                     "port-s=%u",
-                    kOffers[i][0], kOffers[i][1], spi_c, spi_s, port, port);
+                    kOffers[i][0], kOffers[i][1], spi_c, spi_s, port_c,
+                    port_s);
         if (!s.empty()) s += ", ";
         s += buf;
     }
@@ -88,8 +94,13 @@ std::string security_client(uint32_t spi_c, uint32_t spi_s, uint16_t port) {
 
 }  // namespace nekoims
 
-#ifdef _WIN32
+#if defined(_WIN32)
 #include "ipsec_windows.cpp"
+#elif defined(__ANDROID__)
+#include "ipsec_linux.cpp"  // as IpsecSet::xfrm_*, run as root
+#include "ipsec_android.cpp"
+#elif defined(NEKOIMS_IPSEC_PFKEY)
+#include "ipsec_unix.cpp"
 #else
 #include "ipsec_linux.cpp"
 #endif

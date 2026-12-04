@@ -18,7 +18,8 @@ struct AkaResult {
 
 class SimcardClient {
    public:
-    // endpoint: "unix:/path/to/sock" or "http://host:port"
+    // endpoint: "unix:/path/to/sock", "http://host:port", or "android:"
+    // for the Android app's SIM (src/android/bridge.h)
     explicit SimcardClient(const std::string& endpoint);
 
     bool imsi(std::string& out, std::string& error) const;
@@ -33,6 +34,7 @@ class SimcardClient {
 
     std::string unix_path_;
     std::string base_url_;
+    bool android_ = false;
 };
 
 }  // namespace nekoims

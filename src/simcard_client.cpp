@@ -3,6 +3,10 @@
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
 
+#ifdef __ANDROID__
+#include "android/bridge.h"
+#endif
+
 namespace nekoims {
 
 namespace {
@@ -51,7 +55,9 @@ bool from_hex(const std::string& s, std::vector<uint8_t>& out) {
 
 SimcardClient::SimcardClient(const std::string& endpoint) {
     const std::string unix_prefix = "unix:";
-    if (endpoint.compare(0, unix_prefix.size(), unix_prefix) == 0) {
+    if (endpoint == "android:") {
+        android_ = true;
+    } else if (endpoint.compare(0, unix_prefix.size(), unix_prefix) == 0) {
         unix_path_ = endpoint.substr(unix_prefix.size());
         base_url_ = "http://simcard/";
     } else {
@@ -63,6 +69,15 @@ SimcardClient::SimcardClient(const std::string& endpoint) {
 
 bool SimcardClient::get(const std::string& query, std::string& body,
                         std::string& error) const {
+    if (android_) {
+#ifdef __ANDROID__
+        return android::sim_query(query, body, error);
+#else
+        error = "the android: SIM is only there in the Android app";
+        return false;
+#endif
+    }
+
     CURL* curl = curl_easy_init();
     if (!curl) {
         error = "curl_easy_init failed";

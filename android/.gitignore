@@ -1,0 +1,10 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+# Built by build-native.sh
+app/src/main/jniLibs/
+# Made by keys/make-platform-keystore.sh from AOSP's public test keys
+keys/*.p12
+keys/*.pk8
+keys/*.pem
