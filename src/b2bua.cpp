@@ -29,7 +29,27 @@ std::string uri_user(const char* uri) {
     struct uri u;
     pl_set_str(&pl, uri ? uri : "");
     if (uri_decode(&u, &pl)) return std::string();
+    if (!pl_strcasecmp(&u.scheme, "tel")) return pl_str(u.host);
     return pl_str(u.user);
+}
+
+std::string caller_uri(const char* uri) {
+    struct pl pl, user_param;
+    struct uri u;
+    pl_set_str(&pl, uri ? uri : "");
+    if (uri_decode(&u, &pl)) return uri ? uri : "";
+    if (!pl_strcasecmp(&u.scheme, "tel"))
+        return "tel:" + pl_str(u.host);  // drop phone-context o algo.
+
+    const std::string user = pl_str(u.user);
+    const bool phone =
+        !msg_param_decode(&u.params, "user", &user_param) &&
+        !pl_strcasecmp(&user_param, "phone");
+    if ((phone || user[0] == '+') && user.size() > 1 &&
+        user.find_first_not_of("+0123456789*#", 1) == std::string::npos &&
+        user.find('+', 1) == std::string::npos)
+        return "tel:" + user;
+    return uri;
 }
 
 // Status codes worth passing on to the other leg; anything else becomes a
@@ -373,10 +393,7 @@ void B2bua::new_session(struct ua* ua, struct call* call) {
             s.scode = 480;
         } else {
             s.ua_out = lan_ua_;
-            from = call_peeruri(call);
-            if (!from.compare(0, 4, "tel:"))
-                from = "sip:" + from.substr(4, from.find(';') - 4) + "@" +
-                       cfg_.ims_domain;
+            from = caller_uri(call_peeruri(call));
         }
     }
 

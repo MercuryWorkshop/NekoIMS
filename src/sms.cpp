@@ -171,9 +171,8 @@ bool Sms::deliver(const struct sip_msg* msg, const std::string& text,
         struct pl pl;
         pl_set_str(&pl, target.c_str());
         if (!uri_decode(&route, &pl)) {
-            const std::string from =
-                "sip:" + (is_number(sender) ? sender : std::string("sms")) +
-                "@" + cfg_.domain;
+            std::string from = sender_uri(sender);
+            if (from.empty()) from = "sip:sms@" + cfg_.domain;
             const std::string hdrs = "To: <" + target + ">\r\nFrom: <" + from +
                                      ">;tag=" + std::to_string(rand_u32()) +
                                      "\r\n";
@@ -198,7 +197,9 @@ bool Sms::deliver(const struct sip_msg* msg, const std::string& text,
 void Sms::on_lan_message(const struct sip_msg* msg) {
     if (lan_.authorized && !lan_.authorized(msg)) return;
 
-    const std::string to = pl_str(msg->uri.user);
+    // tel:+1555... is decoded with the number as the host
+    const std::string to = pl_str(
+        pl_strcasecmp(&msg->uri.scheme, "tel") ? msg->uri.user : msg->uri.host);
     const uint8_t* body = mbuf_buf(msg->mb);
     const size_t len = mbuf_get_left(msg->mb);
     std::string why;
