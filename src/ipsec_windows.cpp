@@ -125,6 +125,7 @@ GUID kProvider = {
     0x4e4b494d, 0x5365, 0x6341, {0x9a, 0x67, 0x72, 0x65, 0x65, 0x33, 0x32, 0x39}};
 
 HANDLE g_engine = NULL;
+UINT64 g_weight = 0;  // FWPM_FILTER0 takes the 64-bit weight by pointer
 
 std::string werr(DWORD res) {
     char buf[32];
@@ -279,8 +280,20 @@ bool add_filter(const Addr& local, const Addr& remote, uint16_t lport,
                                        ? kCalloutInTransportV4
                                        : kCalloutOutTransportV4;
     }
-    filter.weight.type = FWP_UINT8;
-    filter.weight.uint8 = weight;
+    // An exact 64-bit weight that grows with every filter we add, even
+    // across runs: leftovers a cleanup missed (same conditions) never take
+    // precedence over the filters of the SAs being installed.
+    static UINT64 seq = 0;
+    if (!seq) {
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        seq = ((UINT64(ft.dwHighDateTime) << 32) | ft.dwLowDateTime) /
+              10000;  // ms since 1601, far below the top of the range
+    }
+    g_weight = ++seq;
+    filter.weight.type = FWP_UINT64;
+    filter.weight.uint64 = &g_weight;
+    (void)weight;
     filter.numFilterConditions = n;
     filter.filterCondition = conds;
 
@@ -366,6 +379,59 @@ bool add_sa(UINT64 ctx, bool inbound, uint32_t spi, FWP_IP_VERSION ver,
 
 // Ids are kept in policies_ as "f:<filter id>" / "s:<SA context id>", so
 // ipsec.h stays the same on every platform.
+// After a refused SetSpi: how many filters of ours and SA contexts exist,
+// to tell leftovers from a refusal of this set alone.
+void log_wfp_state() {
+    unsigned ours = 0, ctxs = 0, ctxs_ours = 0;
+    HANDLE h = NULL;
+    if (FwpmFilterCreateEnumHandle0(g_engine, NULL, &h) == ERROR_SUCCESS) {
+        for (;;) {
+            FWPM_FILTER0** f = NULL;
+            UINT32 n = 0;
+            if (FwpmFilterEnum0(g_engine, h, 64, &f, &n) != ERROR_SUCCESS ||
+                !n) {
+                if (f) FwpmFreeMemory0(reinterpret_cast<void**>(&f));
+                break;
+            }
+            for (UINT32 i = 0; i < n; ++i)
+                if (f[i]->providerKey &&
+                    IsEqualGUID(*f[i]->providerKey, kProvider))
+                    ++ours;
+            FwpmFreeMemory0(reinterpret_cast<void**>(&f));
+        }
+        FwpmFilterDestroyEnumHandle0(g_engine, h);
+    }
+    h = NULL;
+    if (IPsecSaContextCreateEnumHandle0(g_engine, NULL, &h) == ERROR_SUCCESS) {
+        for (;;) {
+            IPSEC_SA_CONTEXT1** c = NULL;
+            UINT32 n = 0;
+            if (IPsecSaContextEnum1(g_engine, h, 64, &c, &n) != ERROR_SUCCESS ||
+                !n) {
+                if (c) FwpmFreeMemory0(reinterpret_cast<void**>(&c));
+                break;
+            }
+            for (UINT32 i = 0; i < n; ++i) {
+                ++ctxs;
+                const IPSEC_SA_DETAILS1* d[2] = {c[i]->inboundSa,
+                                                 c[i]->outboundSa};
+                for (int k = 0; k < 2; ++k)
+                    if (d[k] && d[k]->transportFilter &&
+                        d[k]->transportFilter->providerKey &&
+                        IsEqualGUID(*d[k]->transportFilter->providerKey,
+                                    kProvider)) {
+                        ++ctxs_ours;
+                        break;
+                    }
+            }
+            FwpmFreeMemory0(reinterpret_cast<void**>(&c));
+        }
+        IPsecSaContextDestroyEnumHandle0(g_engine, h);
+    }
+    info("ipsec: WFP now has %u filter(s) of ours, %u SA context(s) "
+         "(%u with SAs on our filters)\n", ours, ctxs, ctxs_ours);
+}
+
 std::string tag(char kind, UINT64 id) {
     std::ostringstream o;
     o << kind << ':' << id;
@@ -478,6 +544,7 @@ bool IpsecSet::install(const std::string& local, const std::string& remote,
         if (res != ERROR_SUCCESS) {
             // Neither order: not an order problem, keep the earlier guess
             g_reverse_v6 = order_before;
+            log_wfp_state();
             char s[16];
             std::snprintf(s, sizeof(s), "0x%08x", c.spi_in);
             why = std::string("IPsecSaContextSetSpi0 (") + s +
