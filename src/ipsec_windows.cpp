@@ -566,8 +566,12 @@ bool IpsecSet::install(const std::string& local, const std::string& remote,
          server.alg.c_str(), server.ealg.c_str(), local.c_str(), port,
          remote.c_str(), server.port_s, server.port_c, server.spi_s,
          server.spi_c, spi_c, spi_s);
+    remember(local, remote, port, spi_c, spi_s, server, ck, ik);
     return true;
 }
+
+// What add_sa got accepted (before any SA: the first one it will try).
+uint32_t IpsecSet::lifetime() { return kLifetimes[g_lifetime].seconds; }
 
 void IpsecSet::remove() {
     if (g_engine) {

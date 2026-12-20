@@ -11,6 +11,7 @@ namespace {
 const uint32_t kMinRefresh = 30;  // seconds
 const uint32_t kRetryBase = 30;   // seconds, doubled per failure
 const uint32_t kRetryMax = 600;
+const uint32_t kSaRefreshMargin = 7200;  // s before an SA lifetime ends
 const uint64_t kStopTimeoutMs = 8000;
 const unsigned kMaxAuthFailures = 2;
 
@@ -656,7 +657,11 @@ void ImsRegistration::fail(const char* why) {
     uint32_t delay;
     // Windows refuses some SA sets now and then (see ipsec_windows.cpp);
     // a new REGISTER with new SPIs usually goes through, no need to wait.
-    if (cfg_.sec_agree && !std::strcmp(why, "ipsec") && ipsec_retries_ < 5) {
+    // SFR also answers spi-c=1;spi-s=0 once in a while (after the SAs
+    // timed out on our side), then a proper Security-Server right after.
+    if (cfg_.sec_agree && ipsec_retries_ < 5 &&
+        (!std::strcmp(why, "ipsec") ||
+         !std::strcmp(why, "no usable Security-Server"))) {
         ++ipsec_retries_;
         delay = 2;
     } else {
@@ -673,6 +678,28 @@ void ImsRegistration::timer_handler(void* arg) {
     ImsRegistration* self = static_cast<ImsRegistration*>(arg);
     int err;
     self->expires_ = self->cfg_.expires;
+
+    // Windows drops SAs after a fixed lifetime (8 h), and the P-CSCF
+    // re-REGISTERs without a new challenge, so nothing would replace them:
+    // put the same ones back in time. The margin covers the re-REGISTER
+    // interval (about 50 min here).
+    if (self->cfg_.sec_agree && self->active_ && IpsecSet::lifetime()) {
+        const uint64_t life_ms = IpsecSet::lifetime() * 1000ULL;
+        const uint64_t margin_ms =
+            life_ms / 2 < kSaRefreshMargin * 1000ULL ? life_ms / 2
+                                                     : kSaRefreshMargin * 1000ULL;
+        if (self->active_->age_ms() + margin_ms >= life_ms) {
+            std::string why;
+            if (!self->active_->reinstall(why)) {
+                warning("ims: ipsec: renewing the SAs failed: %s\n",
+                        why.c_str());
+                self->fail("ipsec");
+                return;
+            }
+            info("ims: ipsec: SAs renewed before their %u s lifetime\n",
+                 IpsecSet::lifetime());
+        }
+    }
 
     // re-REGISTER with cached auth info for ipsec-3gpp
     if (self->cfg_.sec_agree && self->curr_nc_ > 0)

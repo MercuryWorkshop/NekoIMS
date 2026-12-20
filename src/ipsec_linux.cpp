@@ -205,8 +205,12 @@ bool IpsecSet::install(const std::string& local, const std::string& remote,
          remote.c_str(), server.port_s, server.port_c, server.spi_s,
          server.spi_c, spi_c, spi_s, if_id.empty() ? "" : ", link netns ",
          if_id.c_str());
+    remember(local, remote, port, spi_c, spi_s, server, ck, ik);
     return true;
 }
+
+// XFRM SAs stay until removed.
+uint32_t IpsecSet::lifetime() { return 0; }
 
 void IpsecSet::remove() {
     std::string out;
