@@ -70,6 +70,12 @@ Copy nekoims.example.json to nekoims.json and edit
 * Domain (ims.mnc<MNC>.mcc<MCC>.pub.3gppnetwork.org) or vzwims.com for Verizon  
 * pcscf (from VPN or whatever value is relevant to your ims bearer if directly attached)
 * msisdn (to your phone number)
+* `audio_codecs`: codecs offered on the IMS side (default
+  `AMR-WB/16000,AMR/8000,PCMU,PCMA`)
+* `amr_wb_mode_set` / `amr_mode_set`: AMR-WB / AMR modes to offer and send,
+  e.g. `"0,1,2"` like VoLTE handsets (default: all). Without it NekoIMS sends
+  AMR-WB at 23.85 kbit/s when the network's SDP has no mode-set, which some
+  networks (SFR) accept but carry no audio for
 ### Control sockets
 baresip's remote control interfaces are both off by default, but can be enabled as follows
 * `"ctrl_tcp": true`: JSON commands and events over netstrings on
