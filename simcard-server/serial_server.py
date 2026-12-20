@@ -84,6 +84,8 @@ ISIM_AID_PREFIX = bytes.fromhex("A0000000871004")
 
 DEFAULT_PORT = "/dev/ttyACM0"
 DEFAULT_UNIX_SOCKET = "/run/nekoims/simcard.sock"
+DEFAULT_TCP = "127.0.0.1:8888"  # where there is no AF_UNIX (Windows)
+HAVE_UNIX = hasattr(socket, "AF_UNIX")
 AT_TIMEOUT = 10          # seconds per AT command (AUTHENTICATE can be slow)
 
 FINAL_OK = {"OK"}
@@ -666,7 +668,7 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(503, {"error": f"{type(e).__name__}: {e}"})
 
 
-if hasattr(socketserver, "UnixStreamServer"):
+if HAVE_UNIX:
     class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn,
                                   socketserver.UnixStreamServer):
         daemon_threads = True
@@ -725,8 +727,9 @@ def main():
                     help="USIM AID in hex (default: from EF.DIR)")
     ap.add_argument("--unix", default=DEFAULT_UNIX_SOCKET,
                     help=f"Unix socket path (default: {DEFAULT_UNIX_SOCKET})")
-    ap.add_argument("--listen", default=None,
-                    help="listen on TCP HOST:PORT instead of the Unix socket")
+    ap.add_argument("--listen", default=None if HAVE_UNIX else DEFAULT_TCP,
+                    help="listen on TCP HOST:PORT instead of the Unix socket"
+                         + ("" if HAVE_UNIX else f" (default: {DEFAULT_TCP})"))
     ap.add_argument("--force", action="store_true",
                     help="run even if ModemManager has claimed the port")
     ap.add_argument("--msisdn", default=None,
