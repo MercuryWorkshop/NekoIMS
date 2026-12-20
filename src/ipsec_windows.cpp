@@ -60,10 +60,25 @@ namespace nekoims {
 
 namespace {
 
-// SA lifetime: Windows caps IPsec SAs at 2880 minutes (48 h) and answers
-// anything longer with FWP_E_OUT_OF_BOUNDS at IPsecSaContextAddInbound0.
-// A REGISTER that answers a new challenge installs a new set before then.
-const UINT32 kLifetimeSeconds = 172800;
+// SA lifetimes. IPsecSaContextAdd*0 answers FWP_E_OUT_OF_BOUNDS
+// (0x80320028) when one is outside what Windows allows, and the limits
+// aren't documented for manual SAs; Windows Firewall's own quick-mode
+// settings take 5-2880 minutes and 20480-2147483647 KB. Tried in order on
+// that error, the first one accepted is kept for later SAs. A REGISTER that
+// answers a new challenge installs a new set before the shortest expires.
+struct Lifetime {
+    UINT32 seconds, kilobytes, packets;
+};
+const Lifetime kLifetimes[] = {
+    {172800, 2147483647u, 0},           // 48 h, no volume or packet limit
+    {172800, 2147483647u, 2147483647u},
+    {172800, 2147483647u, 0xFFFFFFFFu},
+    {28800, 2147483647u, 0},            // 8 h
+    {3600, 100000, 0},                  // Windows' quick-mode defaults
+    {3600, 100000, 0xFFFFFFFFu},
+};
+size_t g_lifetime = 0;
+const DWORD kErrOutOfBounds = 0x80320028;  // FWP_E_OUT_OF_BOUNDS
 
 // Byte order of IPv6 addresses in IPSEC_TRAFFIC1. Filter conditions take
 // them in network order; strongSwan's kernel-wfp reverses all 16 bytes for
@@ -263,48 +278,62 @@ bool add_filter(const Addr& local, const Addr& remote, uint16_t lport,
 bool add_sa(UINT64 ctx, bool inbound, uint32_t spi, FWP_IP_VERSION ver,
             const SecMech& m, const std::vector<uint8_t>& ikey,
             const std::vector<uint8_t>& ck, std::string& why) {
-    IPSEC_SA_AUTH_AND_CIPHER_INFORMATION0 info;
-    std::memset(&info, 0, sizeof(info));
+    IPSEC_SA_AUTH_AND_CIPHER_INFORMATION0 keys;
+    std::memset(&keys, 0, sizeof(keys));
     const bool sha1 = m.alg == "hmac-sha-1-96";
-    info.saAuthInformation.authTransform.authTransformId.authType =
+    keys.saAuthInformation.authTransform.authTransformId.authType =
         sha1 ? NEKOIMS_AUTH_SHA_1 : NEKOIMS_AUTH_MD5;
-    info.saAuthInformation.authTransform.authTransformId.authConfig =
+    keys.saAuthInformation.authTransform.authTransformId.authConfig =
         sha1 ? NEKOIMS_AUTH_CONFIG_HMAC_SHA_1_96
              : NEKOIMS_AUTH_CONFIG_HMAC_MD5_96;
-    info.saAuthInformation.authKey.size = UINT32(ikey.size());
-    info.saAuthInformation.authKey.data = const_cast<UINT8*>(ikey.data());
+    keys.saAuthInformation.authKey.size = UINT32(ikey.size());
+    keys.saAuthInformation.authKey.data = const_cast<UINT8*>(ikey.data());
 
     IPSEC_SA0 sa;
     std::memset(&sa, 0, sizeof(sa));
     sa.spi = spi;
     if (m.ealg == "aes-cbc") {
-        info.saCipherInformation.cipherTransform.cipherTransformId
+        keys.saCipherInformation.cipherTransform.cipherTransformId
             .cipherType = NEKOIMS_CIPHER_AES_128;
-        info.saCipherInformation.cipherTransform.cipherTransformId
+        keys.saCipherInformation.cipherTransform.cipherTransformId
             .cipherConfig = NEKOIMS_CIPHER_CONFIG_CBC_AES_128;
-        info.saCipherInformation.cipherKey.size = UINT32(ck.size());
-        info.saCipherInformation.cipherKey.data = const_cast<UINT8*>(ck.data());
+        keys.saCipherInformation.cipherKey.size = UINT32(ck.size());
+        keys.saCipherInformation.cipherKey.data = const_cast<UINT8*>(ck.data());
         sa.saTransformType = NEKOIMS_TRANSFORM_ESP_AUTH_AND_CIPHER;
-        sa.espAuthAndCipherInformation = &info;
+        sa.espAuthAndCipherInformation = &keys;
     } else {
         sa.saTransformType = NEKOIMS_TRANSFORM_ESP_AUTH;
-        sa.espAuthInformation = &info.saAuthInformation;
+        sa.espAuthInformation = &keys.saAuthInformation;
     }
 
-    IPSEC_SA_BUNDLE0 bundle;
-    std::memset(&bundle, 0, sizeof(bundle));
-    bundle.lifetime.lifetimeSeconds = kLifetimeSeconds;
-    bundle.numSAs = 1;
-    bundle.saList = &sa;
-    bundle.ipVersion = ver;
+    const size_t n = sizeof(kLifetimes) / sizeof(kLifetimes[0]);
+    DWORD res = ERROR_SUCCESS;
+    for (; g_lifetime < n; ++g_lifetime) {
+        const Lifetime& lt = kLifetimes[g_lifetime];
+        IPSEC_SA_BUNDLE0 bundle;
+        std::memset(&bundle, 0, sizeof(bundle));
+        bundle.lifetime.lifetimeSeconds = lt.seconds;
+        bundle.lifetime.lifetimeKilobytes = lt.kilobytes;
+        bundle.lifetime.lifetimePackets = lt.packets;
+        bundle.numSAs = 1;
+        bundle.saList = &sa;
+        bundle.ipVersion = ver;
 
-    DWORD res;
-    if (inbound) {
-        res = IPsecSaContextAddInbound0(g_engine, ctx, &bundle);
-    } else {
-        bundle.flags |= kAssumeUdpContextOutbound;
-        res = IPsecSaContextAddOutbound0(g_engine, ctx, &bundle);
+        if (inbound) {
+            res = IPsecSaContextAddInbound0(g_engine, ctx, &bundle);
+        } else {
+            bundle.flags |= kAssumeUdpContextOutbound;
+            res = IPsecSaContextAddOutbound0(g_engine, ctx, &bundle);
+        }
+        if (res != kErrOutOfBounds) break;
+        info("ipsec: lifetime %u s / %u KB / %u packets out of bounds\n",
+             lt.seconds, lt.kilobytes, lt.packets);
     }
+    if (g_lifetime == n) g_lifetime = n - 1;  // keep the last for the error
+    if (res == ERROR_SUCCESS && g_lifetime)
+        info("ipsec: SA lifetime %u s / %u KB / %u packets accepted\n",
+             kLifetimes[g_lifetime].seconds, kLifetimes[g_lifetime].kilobytes,
+             kLifetimes[g_lifetime].packets);
     if (res != ERROR_SUCCESS) {
         char s[16];
         std::snprintf(s, sizeof(s), "0x%08x", spi);
