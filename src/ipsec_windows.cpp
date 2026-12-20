@@ -60,9 +60,10 @@ namespace nekoims {
 
 namespace {
 
-// SA lifetime. Each REGISTER that answers a challenge installs a new set,
-// so this only has to outlast one registration (NekoIMS asks for 600000 s).
-const UINT32 kLifetimeSeconds = 30u * 24 * 3600;
+// SA lifetime: Windows caps IPsec SAs at 2880 minutes (48 h) and answers
+// anything longer with FWP_E_OUT_OF_BOUNDS at IPsecSaContextAddInbound0.
+// A REGISTER that answers a new challenge installs a new set before then.
+const UINT32 kLifetimeSeconds = 172800;
 
 // Byte order of IPv6 addresses in IPSEC_TRAFFIC1. Filter conditions take
 // them in network order; strongSwan's kernel-wfp reverses all 16 bytes for
