@@ -666,9 +666,10 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(503, {"error": f"{type(e).__name__}: {e}"})
 
 
-class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn,
-                              socketserver.UnixStreamServer):
-    daemon_threads = True
+if hasattr(socketserver, "UnixStreamServer"):
+    class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn,
+                                  socketserver.UnixStreamServer):
+        daemon_threads = True
 
 
 class ThreadingTCPHTTPServer(socketserver.ThreadingMixIn,
