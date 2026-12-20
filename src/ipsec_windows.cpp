@@ -70,10 +70,10 @@ struct Lifetime {
     UINT32 seconds, kilobytes, packets;
 };
 const Lifetime kLifetimes[] = {
-    {172800, 2147483647u, 0},           // 48 h, no volume or packet limit
+    {28800, 2147483647u, 0},            // 8 h, accepted by Windows 11
+    {172800, 2147483647u, 0},           // 48 h: refused there
     {172800, 2147483647u, 2147483647u},
     {172800, 2147483647u, 0xFFFFFFFFu},
-    {28800, 2147483647u, 0},            // 8 h
     {3600, 100000, 0},                  // Windows' quick-mode defaults
     {3600, 100000, 0xFFFFFFFFu},
 };

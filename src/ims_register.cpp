@@ -142,9 +142,17 @@ void ImsRegistration::new_dialog() {
     cseq_ = rand_u16();
 }
 
+// Windows' IPsecSaContextSetSpi0 refuses odd inbound SPIs
+// (FWP_E_INVALID_PARAMETER), so they are even there.
 void ImsRegistration::new_spis() {
-    do spi_c_ = rand_u32(); while (spi_c_ < 0x100);
-    do spi_s_ = rand_u32(); while (spi_s_ < 0x100 || spi_s_ == spi_c_);
+#ifdef _WIN32
+    const uint32_t mask = ~uint32_t(1);
+#else
+    const uint32_t mask = ~uint32_t(0);
+#endif
+    do spi_c_ = rand_u32() & mask; while (spi_c_ < 0x100);
+    do spi_s_ = rand_u32() & mask;
+    while (spi_s_ < 0x100 || spi_s_ == spi_c_);
 }
 
 void ImsRegistration::set_route(const std::string& route) {
