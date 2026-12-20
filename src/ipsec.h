@@ -71,6 +71,9 @@ class IpsecSet {
 
     // Leftovers of a previous run (our reqid range) in this netns.
     static void flush_stale();
+    // Drops OS-side state kept between sets (Windows: the WFP session and
+    // the IPv6 byte order guess) after a failed install, then flush_stale().
+    static void reset();
 
    private:
     std::vector<uint32_t> reqids_;

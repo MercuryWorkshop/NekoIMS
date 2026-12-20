@@ -631,6 +631,13 @@ void ImsRegistration::fail(const char* why) {
     std::memset(curr_resp_, 0x00, sizeof(curr_resp_));
     drop_ipsec();
     new_dialog();
+    // Fresh SPIs and a fresh WFP session for the retry: an SPI or a leftover
+    // the network stack still holds would otherwise fail every retry the
+    // same way.
+    if (cfg_.sec_agree) {
+        IpsecSet::reset();
+        new_spis();
+    }
 
     if (stopping_) {
         finish_stop();

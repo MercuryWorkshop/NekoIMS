@@ -317,6 +317,9 @@ void IpsecSet::forget_shared(const IpsecSet& other) {
     }
 }
 
+// Nothing kept between sets on Linux beyond what remove() undoes.
+void IpsecSet::reset() {}
+
 void IpsecSet::flush_stale() {
     char prio[24];
     re_snprintf(prio, sizeof(prio), " priority %u ", kPriority);

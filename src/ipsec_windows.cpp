@@ -408,6 +408,7 @@ bool IpsecSet::install(const std::string& local, const std::string& remote,
         // SA context and inbound SPI, in either IPv6 byte order (see
         // g_reverse_v6): both only fail on the order at SetSpi.
         DWORD res = ERROR_SUCCESS;
+        const bool order_before = g_reverse_v6;
         const int orders = l.v6 ? 2 : 1;
         for (int attempt = 0; attempt < orders; ++attempt) {
             IPSEC_TRAFFIC1 traffic;
@@ -443,6 +444,8 @@ bool IpsecSet::install(const std::string& local, const std::string& remote,
                  g_reverse_v6 ? "reversed" : "network order");
         }
         if (res != ERROR_SUCCESS) {
+            // Neither order: not an order problem, keep the earlier guess
+            g_reverse_v6 = order_before;
             char s[16];
             std::snprintf(s, sizeof(s), "0x%08x", c.spi_in);
             why = std::string("IPsecSaContextSetSpi0 (") + s +
@@ -563,8 +566,6 @@ void IpsecSet::flush_stale() {
         }
         FwpmFilterDestroyEnumHandle0(g_engine, h);
     }
-    if (stale.empty()) return;
-
     std::vector<UINT64> ctxs;
     h = NULL;
     if (IPsecSaContextCreateEnumHandle0(g_engine, NULL, &h) == ERROR_SUCCESS) {
@@ -582,8 +583,11 @@ void IpsecSet::flush_stale() {
                 bool ours = false;
                 for (int k = 0; k < 2 && !ours; ++k) {
                     if (!d[k] || !d[k]->transportFilter) continue;
+                    const FWPM_FILTER0* tf = d[k]->transportFilter;
+                    ours = tf->providerKey &&
+                           IsEqualGUID(*tf->providerKey, kProvider);
                     for (size_t j = 0; j < stale.size() && !ours; ++j)
-                        ours = stale[j] == d[k]->transportFilter->filterId;
+                        ours = stale[j] == tf->filterId;
                 }
                 if (ours) ctxs.push_back(c[i]->saContextId);
             }
@@ -591,12 +595,33 @@ void IpsecSet::flush_stale() {
         }
         IPsecSaContextDestroyEnumHandle0(g_engine, h);
     }
-    for (size_t i = 0; i < ctxs.size(); ++i)
-        IPsecSaContextDeleteById0(g_engine, ctxs[i]);
-    for (size_t i = 0; i < stale.size(); ++i)
-        FwpmFilterDeleteById0(g_engine, stale[i]);
+    if (stale.empty() && ctxs.empty()) return;
+    unsigned bad = 0;
+    DWORD last = ERROR_SUCCESS;
+    for (size_t i = 0; i < ctxs.size(); ++i) {
+        const DWORD r = IPsecSaContextDeleteById0(g_engine, ctxs[i]);
+        if (r != ERROR_SUCCESS) ++bad, last = r;
+    }
+    for (size_t i = 0; i < stale.size(); ++i) {
+        const DWORD r = FwpmFilterDeleteById0(g_engine, stale[i]);
+        if (r != ERROR_SUCCESS) ++bad, last = r;
+    }
     info("ipsec: removed %u stale WFP filter(s), %u SA context(s)\n",
          unsigned(stale.size()), unsigned(ctxs.size()));
+    if (bad)
+        warning("ipsec: %u stale WFP object(s) could not be removed (%s)\n",
+                bad, werr(last).c_str());
+}
+
+// After a failed install: a new WFP session (a stuck one would fail every
+// retry), the byte order guess back to network order, then the leftovers.
+void IpsecSet::reset() {
+    if (g_engine) {
+        FwpmEngineClose0(g_engine);
+        g_engine = NULL;
+    }
+    g_reverse_v6 = false;
+    flush_stale();
 }
 
 }  // namespace nekoims
