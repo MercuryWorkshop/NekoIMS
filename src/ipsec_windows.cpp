@@ -64,11 +64,14 @@ namespace {
 // so this only has to outlast one registration (NekoIMS asks for 600000 s).
 const UINT32 kLifetimeSeconds = 30u * 24 * 3600;
 
-// strongSwan's kernel-wfp hands IPv6 addresses to IPSEC_TRAFFIC with all 16
-// bytes reversed (host2address6), while filter conditions take them in
-// network order. Mirrored here; if the SAs never match IPv6 traffic, this
-// is the first thing to flip.
-const bool kReverseV6Traffic = true;
+// Byte order of IPv6 addresses in IPSEC_TRAFFIC1. Filter conditions take
+// them in network order; strongSwan's kernel-wfp reverses all 16 bytes for
+// IPSEC_TRAFFIC (host2address6), which Windows 11 refuses at
+// IPsecSaContextSetSpi0 (FWP_E_INVALID_PARAMETER) when the result doesn't
+// match the inbound filter. Network order first, the other on that error;
+// whichever works is kept.
+bool g_reverse_v6 = false;
+const DWORD kErrInvalidParameter = 0x80320035;  // FWP_E_INVALID_PARAMETER
 
 // WFP GUIDs, by value: MinGW's headers lack them and MSVC's only declare
 // them (values from strongSwan's kernel_wfp_compat.c, i.e. the Windows SDK).
@@ -171,7 +174,7 @@ void traffic_addr(const Addr& a, UINT8 out[16], UINT32& out4) {
         return;
     }
     for (int i = 0; i < 16; ++i)
-        out[i] = kReverseV6Traffic ? a.v6b[15 - i] : a.v6b[i];
+        out[i] = g_reverse_v6 ? a.v6b[15 - i] : a.v6b[i];
 }
 
 // One IPsec transport filter: local/remote address, our port, and the
@@ -372,29 +375,43 @@ bool IpsecSet::install(const std::string& local, const std::string& remote,
         }
         policies_.push_back(tag('f', in_id));
 
-        IPSEC_TRAFFIC1 traffic;
-        std::memset(&traffic, 0, sizeof(traffic));
-        traffic.ipVersion = ver;
-        traffic.trafficType = IPSEC_TRAFFIC_TYPE_TRANSPORT;
-        traffic.ipsecFilterId = out_id;
-        traffic_addr(l, traffic.localV6Address, traffic.localV4Address);
-        traffic_addr(r, traffic.remoteV6Address, traffic.remoteV4Address);
+        // SA context and inbound SPI, in either IPv6 byte order (see
+        // g_reverse_v6): both only fail on the order at SetSpi.
+        DWORD res = ERROR_SUCCESS;
+        const int orders = l.v6 ? 2 : 1;
+        for (int attempt = 0; attempt < orders; ++attempt) {
+            IPSEC_TRAFFIC1 traffic;
+            std::memset(&traffic, 0, sizeof(traffic));
+            traffic.ipVersion = ver;
+            traffic.trafficType = IPSEC_TRAFFIC_TYPE_TRANSPORT;
+            traffic.ipsecFilterId = out_id;
+            traffic_addr(l, traffic.localV6Address, traffic.localV4Address);
+            traffic_addr(r, traffic.remoteV6Address, traffic.remoteV4Address);
 
-        DWORD res = IPsecSaContextCreate1(g_engine, &traffic, NULL, NULL,
-                                          &sa_id);
-        if (res != ERROR_SUCCESS) {
-            why = "IPsecSaContextCreate1 failed: " + werr(res);
-            remove();
-            return false;
+            sa_id = 0;
+            res = IPsecSaContextCreate1(g_engine, &traffic, NULL, NULL,
+                                        &sa_id);
+            if (res != ERROR_SUCCESS) {
+                why = "IPsecSaContextCreate1 failed: " + werr(res);
+                remove();
+                return false;
+            }
+
+            IPSEC_GETSPI1 getspi;
+            std::memset(&getspi, 0, sizeof(getspi));
+            getspi.inboundIpsecTraffic = traffic;
+            getspi.inboundIpsecTraffic.ipsecFilterId = in_id;
+            getspi.ipVersion = ver;
+            res = IPsecSaContextSetSpi0(g_engine, sa_id, &getspi, c.spi_in);
+            if (res == ERROR_SUCCESS) break;
+
+            IPsecSaContextDeleteById0(g_engine, sa_id);
+            sa_id = 0;
+            if (res != kErrInvalidParameter || attempt + 1 == orders) break;
+            g_reverse_v6 = !g_reverse_v6;
+            info("ipsec: SetSpi refused the IPv6 byte order, trying %s\n",
+                 g_reverse_v6 ? "reversed" : "network order");
         }
-        policies_.push_back(tag('s', sa_id));
-
-        IPSEC_GETSPI1 getspi;
-        std::memset(&getspi, 0, sizeof(getspi));
-        getspi.inboundIpsecTraffic = traffic;
-        getspi.inboundIpsecTraffic.ipsecFilterId = in_id;
-        getspi.ipVersion = ver;
-        res = IPsecSaContextSetSpi0(g_engine, sa_id, &getspi, c.spi_in);
         if (res != ERROR_SUCCESS) {
             char s[16];
             std::snprintf(s, sizeof(s), "0x%08x", c.spi_in);
@@ -403,6 +420,7 @@ bool IpsecSet::install(const std::string& local, const std::string& remote,
             remove();
             return false;
         }
+        policies_.push_back(tag('s', sa_id));
 
         if (!add_sa(sa_id, true, c.spi_in, ver, server, ikey, ck, why) ||
             !add_sa(sa_id, false, c.spi_out, ver, server, ikey, ck, why)) {
