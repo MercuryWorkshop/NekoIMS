@@ -344,6 +344,7 @@ void ImsRegistration::on_ok(const struct sip_msg* msg) {
     sent_credentials_ = false;
     auth_failures_ = 0;
     retry_count_ = 0;
+    ipsec_retries_ = 0;
 
     if (stopping_) {
         info("ims: deregistered\n");
@@ -644,9 +645,17 @@ void ImsRegistration::fail(const char* why) {
         return;
     }
 
-    uint32_t delay = kRetryBase << (retry_count_ < 5 ? retry_count_ : 5);
-    if (delay > kRetryMax) delay = kRetryMax;
-    ++retry_count_;
+    uint32_t delay;
+    // Windows refuses some SA sets now and then (see ipsec_windows.cpp);
+    // a new REGISTER with new SPIs usually goes through, no need to wait.
+    if (cfg_.sec_agree && !std::strcmp(why, "ipsec") && ipsec_retries_ < 5) {
+        ++ipsec_retries_;
+        delay = 2;
+    } else {
+        delay = kRetryBase << (retry_count_ < 5 ? retry_count_ : 5);
+        if (delay > kRetryMax) delay = kRetryMax;
+        ++retry_count_;
+    }
 
     warning("ims: registration failed (%s), retrying in %u s\n", why, delay);
     tmr_start(&tmr_, delay * 1000ULL, timer_handler, this);
