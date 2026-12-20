@@ -195,11 +195,14 @@ void traffic_addr(const Addr& a, UINT8 out[16], UINT32& out4) {
 
 // One IPsec transport filter: local/remote address, our port, and the
 // P-CSCF's port unless rport is 0 (any).
+// With rport 0 and a non-zero not_rport, every P-CSCF port but that one:
+// two port ranges, which WFP ORs since they share a field.
 bool add_filter(const Addr& local, const Addr& remote, uint16_t lport,
                 uint16_t rport, bool inbound, UINT8 weight, UINT64& id,
-                std::string& why) {
+                std::string& why, uint16_t not_rport = 0) {
     FWP_BYTE_ARRAY16 l6, r6;
-    FWPM_FILTER_CONDITION0 conds[4];
+    FWP_RANGE0 ranges[2];
+    FWPM_FILTER_CONDITION0 conds[5];
     std::memset(conds, 0, sizeof(conds));
     UINT32 n = 0;
 
@@ -239,6 +242,22 @@ bool add_filter(const Addr& local, const Addr& remote, uint16_t lport,
         conds[n].conditionValue.type = FWP_UINT16;
         conds[n].conditionValue.uint16 = rport;
         ++n;
+    } else if (not_rport) {
+        std::memset(ranges, 0, sizeof(ranges));
+        const uint16_t lo[2] = {1, uint16_t(not_rport + 1)};
+        const uint16_t hi[2] = {uint16_t(not_rport - 1), 65535};
+        for (int k = 0; k < 2; ++k) {
+            if (lo[k] > hi[k] || (k == 1 && not_rport == 65535)) continue;
+            ranges[k].valueLow.type = FWP_UINT16;
+            ranges[k].valueLow.uint16 = lo[k];
+            ranges[k].valueHigh.type = FWP_UINT16;
+            ranges[k].valueHigh.uint16 = hi[k];
+            conds[n].fieldKey = kCondRemotePort;
+            conds[n].matchType = FWP_MATCH_RANGE;
+            conds[n].conditionValue.type = FWP_RANGE_TYPE;
+            conds[n].conditionValue.rangeValue = &ranges[k];
+            ++n;
+        }
     }
 
     FWPM_FILTER0 filter;
@@ -382,10 +401,14 @@ bool IpsecSet::install(const std::string& local, const std::string& remote,
         uint32_t spi_out;  // the P-CSCF's
         uint32_t spi_in;   // ours
         UINT8 in_weight;
+        uint16_t in_not_rport;  // with in_rport 0: every port but this one
     };
+    // The inbound filters must not overlap: the P-CSCF's requests come from
+    // any port but port-s, its responses from port-s. Overlapping ones made
+    // SetSpi fail now and then for the second context.
     const Ctx ctxs[2] = {
-        {server.port_s, server.port_s, server.spi_s, spi_c, 5},
-        {server.port_c, 0, server.spi_c, spi_s, 10},
+        {server.port_s, server.port_s, server.spi_s, spi_c, 10, 0},
+        {server.port_c, 0, server.spi_c, spi_s, 10, server.port_s},
     };
     const FWP_IP_VERSION ver = l.v6 ? FWP_IP_VERSION_V6 : FWP_IP_VERSION_V4;
 
@@ -399,7 +422,7 @@ bool IpsecSet::install(const std::string& local, const std::string& remote,
         }
         policies_.push_back(tag('f', out_id));
         if (!add_filter(l, r, port, c.in_rport, true, c.in_weight, in_id,
-                        why)) {
+                        why, c.in_not_rport)) {
             remove();
             return false;
         }
@@ -434,6 +457,15 @@ bool IpsecSet::install(const std::string& local, const std::string& remote,
             getspi.inboundIpsecTraffic.ipsecFilterId = in_id;
             getspi.ipVersion = ver;
             res = IPsecSaContextSetSpi0(g_engine, sa_id, &getspi, c.spi_in);
+            // Also refused now and then right after the filters were added
+            for (int tries = 1; res == kErrInvalidParameter && tries < 4;
+                 ++tries) {
+                Sleep(100 * tries);
+                res = IPsecSaContextSetSpi0(g_engine, sa_id, &getspi,
+                                            c.spi_in);
+                if (res == ERROR_SUCCESS)
+                    info("ipsec: SetSpi accepted on try %d\n", tries + 1);
+            }
             if (res == ERROR_SUCCESS) break;
 
             IPsecSaContextDeleteById0(g_engine, sa_id);
