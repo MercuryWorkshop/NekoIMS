@@ -41,7 +41,9 @@ of the file lists the options; arguments after `--` go to nekoims. Python 3
 with pyscard is needed for the SIM server and mkconfig.
 
 Windows on ARM uses the x86_64 strongSwan build due to what seems to be a compiler but on llvm arm64 windows targets with varargs. NekoIMS itself builds natively.
-`sec_agree` (IMS IPsec, needed by AT&T) is not implemented on Windows yet.
+`sec_agree` (IMS IPsec, needed by AT&T) uses WFP transport-mode SAs on
+Windows (`src/ipsec_windows.cpp`, experimental): it needs Administrator and
+the Base Filtering Engine service.
 
 ### Dependencies (should be populated via cmake)
 * libcurl

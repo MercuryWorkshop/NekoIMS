@@ -1,26 +1,479 @@
 // Windows implementation of IpsecSet, included by ipsec.cpp. Not built on
 // its own.
 //
-// There is no ip xfrm here; sec-agree would need transport-mode SAs through
-// WFP (IPsecSaContextCreate and friends). Until then registration fails with
-// a clear reason when sec_agree is on.
+// Transport-mode ESP SAs through the Windows Filtering Platform, keyed by
+// hand like strongSwan's kernel-wfp plugin does (no IKE: keys come from the
+// AKA, SPIs and ports from the Security-* headers, see ipsec.h).
+//
+// WFP pairs SAs in "SA contexts": one inbound and one outbound SA, tied to
+// an outbound and an inbound IPsec transport filter. TS 33.203 7.1 gives the
+// UE four SAs, so a set is two contexts:
+//
+//   context S: out u:port -> p:port_s  SPI p.spi_s,  in p:port_s -> u  SPI spi_c
+//   context C: out u:port -> p:port_c  SPI p.spi_c,  in p:*      -> u  SPI spi_s
+//
+// The filters select on addresses and ports without a protocol condition,
+// so SIP over UDP and TCP both go through the SAs (RFC 3261 18.1.1).
+//
+// Inbound, the P-CSCF picks the SA by our port alone (ours are all the
+// same) and sends everything, responses from port-s included, on the SA for
+// our spi-s (see ipsec_linux.cpp). So context C's inbound filter takes any
+// P-CSCF port and outweighs context S's, which only exists because WFP needs
+// an inbound filter to set an SPI on.
+//
+// Everything lives in a dynamic WFP session: if NekoIMS dies, BFE removes
+// the filters with it.
+//
+// Needs Administrator (start.ps1 already elevates) and the Base Filtering
+// Engine service (BFE, on by default).
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <rpc.h>
+#include <fwpmu.h>
+
+#include <cstring>
+#include <sstream>
+
+#ifdef _MSC_VER
+#pragma comment(lib, "fwpuclnt.lib")
+#pragma comment(lib, "rpcrt4.lib")
+#pragma comment(lib, "ws2_32.lib")
+#endif
+
+// Transform and algorithm ids by their Windows SDK values: MinGW numbers
+// some of these enums from 0 instead of 1 and lacks the *_TRANSFORM_ID_*
+// initializers (see strongSwan's kernel_wfp_compat.h).
+#define NEKOIMS_TRANSFORM_ESP_AUTH ((IPSEC_TRANSFORM_TYPE)2)
+#define NEKOIMS_TRANSFORM_ESP_AUTH_AND_CIPHER ((IPSEC_TRANSFORM_TYPE)4)
+#define NEKOIMS_AUTH_MD5 ((IPSEC_AUTH_TYPE)0)            // IPSEC_AUTH_MD5
+#define NEKOIMS_AUTH_SHA_1 ((IPSEC_AUTH_TYPE)1)          // IPSEC_AUTH_SHA_1
+#define NEKOIMS_AUTH_CONFIG_HMAC_MD5_96 ((IPSEC_AUTH_CONFIG)0)
+#define NEKOIMS_AUTH_CONFIG_HMAC_SHA_1_96 ((IPSEC_AUTH_CONFIG)1)
+#define NEKOIMS_CIPHER_AES_128 ((IPSEC_CIPHER_TYPE)3)    // IPSEC_CIPHER_TYPE_AES_128
+#define NEKOIMS_CIPHER_CONFIG_CBC_AES_128 ((IPSEC_CIPHER_CONFIG)3)
 
 namespace nekoims {
 
-bool IpsecSet::install(const std::string&, const std::string&, uint16_t,
-                       uint32_t, uint32_t, const SecMech&,
-                       const std::vector<uint8_t>&,
-                       const std::vector<uint8_t>&, std::string& why) {
-    why = "sec_agree IPsec is only implemented on Linux";
+namespace {
+
+// SA lifetime. Each REGISTER that answers a challenge installs a new set,
+// so this only has to outlast one registration (NekoIMS asks for 600000 s).
+const UINT32 kLifetimeSeconds = 30u * 24 * 3600;
+
+// strongSwan's kernel-wfp hands IPv6 addresses to IPSEC_TRAFFIC with all 16
+// bytes reversed (host2address6), while filter conditions take them in
+// network order. Mirrored here; if the SAs never match IPv6 traffic, this
+// is the first thing to flip.
+const bool kReverseV6Traffic = true;
+
+// WFP GUIDs, by value: MinGW's headers lack them and MSVC's only declare
+// them (values from strongSwan's kernel_wfp_compat.c, i.e. the Windows SDK).
+const GUID kCondLocalAddr = {
+    0xd9ee00de, 0xc1ef, 0x4617, {0xbf, 0xe3, 0xff, 0xd8, 0xf5, 0xa0, 0x89, 0x57}};
+const GUID kCondRemoteAddr = {
+    0xb235ae9a, 0x1d64, 0x49b8, {0xa4, 0x4c, 0x5f, 0xf3, 0xd9, 0x09, 0x50, 0x45}};
+const GUID kCondLocalPort = {
+    0x0c1ba1af, 0x5765, 0x453f, {0xaf, 0x22, 0xa8, 0xf7, 0x91, 0xac, 0x77, 0x5b}};
+const GUID kCondRemotePort = {
+    0xc35a604d, 0xd22b, 0x4e1a, {0x91, 0xb4, 0x68, 0xf6, 0x74, 0xee, 0x67, 0x4b}};
+const GUID kLayerInTransportV4 = {
+    0x5926dfc8, 0xe3cf, 0x4426, {0xa2, 0x83, 0xdc, 0x39, 0x3f, 0x5d, 0x0f, 0x9d}};
+const GUID kLayerInTransportV6 = {
+    0x634a869f, 0xfc23, 0x4b90, {0xb0, 0xc1, 0xbf, 0x62, 0x0a, 0x36, 0xae, 0x6f}};
+const GUID kLayerOutTransportV4 = {
+    0x09e61aea, 0xd214, 0x46e2, {0x9b, 0x21, 0xb2, 0x6b, 0x0b, 0x2f, 0x28, 0xc8}};
+const GUID kLayerOutTransportV6 = {
+    0xe1735bde, 0x013f, 0x4655, {0xb3, 0x51, 0xa4, 0x9e, 0x15, 0x76, 0x2d, 0xf0}};
+const GUID kCalloutInTransportV4 = {
+    0x5132900d, 0x5e84, 0x4b5f, {0x80, 0xe4, 0x01, 0x74, 0x1e, 0x81, 0xff, 0x10}};
+const GUID kCalloutInTransportV6 = {
+    0x49d3ac92, 0x2a6c, 0x4dcf, {0x95, 0x5f, 0x1c, 0x3b, 0xe0, 0x09, 0xdd, 0x99}};
+const GUID kCalloutOutTransportV4 = {
+    0x4b46bf0a, 0x4523, 0x4e57, {0xaa, 0x38, 0xa8, 0x79, 0x87, 0xc9, 0x10, 0xd9}};
+const GUID kCalloutOutTransportV6 = {
+    0x38d87722, 0xad83, 0x4f11, {0xa9, 0x1f, 0xdf, 0x0f, 0xb0, 0x77, 0x22, 0x5b}};
+
+// kSessionDynamic, kAssumeUdpContextOutbound
+const UINT32 kSessionDynamic = 0x00000001;
+const UINT32 kAssumeUdpContextOutbound = 1u << 11;
+
+HANDLE g_engine = NULL;
+
+std::string werr(DWORD res) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "0x%08lx", (unsigned long)res);
+    return buf;
+}
+
+// Opens the shared dynamic session once.
+bool engine(std::string& why) {
+    if (g_engine) return true;
+    FWPM_SESSION0 session;
+    std::memset(&session, 0, sizeof(session));
+    session.displayData.name = const_cast<wchar_t*>(L"NekoIMS sec-agree");
+    session.displayData.description =
+        const_cast<wchar_t*>(L"NekoIMS IMS IPsec (TS 33.203)");
+    session.flags = kSessionDynamic;
+    const DWORD res =
+        FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, &session, &g_engine);
+    if (res != ERROR_SUCCESS) {
+        g_engine = NULL;
+        why = "FwpmEngineOpen0 failed: " + werr(res) +
+              " (Administrator and the BFE service are needed)";
+        return false;
+    }
+    return true;
+}
+
+struct Addr {
+    bool v6 = false;
+    UINT32 v4 = 0;    // host order, as WFP wants it
+    UINT8 v6b[16];    // network order
+};
+
+bool parse_addr(const std::string& s, Addr& a) {
+    in6_addr a6;
+    in_addr a4;
+    if (inet_pton(AF_INET6, s.c_str(), &a6) == 1) {
+        a.v6 = true;
+        std::memcpy(a.v6b, &a6, 16);
+        return true;
+    }
+    if (inet_pton(AF_INET, s.c_str(), &a4) == 1) {
+        a.v6 = false;
+        a.v4 = ntohl(a4.s_addr);
+        return true;
+    }
     return false;
 }
 
-void IpsecSet::remove() {}
+void traffic_addr(const Addr& a, UINT8 out[16], UINT32& out4) {
+    if (!a.v6) {
+        out4 = a.v4;
+        return;
+    }
+    for (int i = 0; i < 16; ++i)
+        out[i] = kReverseV6Traffic ? a.v6b[15 - i] : a.v6b[i];
+}
 
-std::string IpsecSet::stats() const { return std::string(); }
+// One IPsec transport filter: local/remote address, our port, and the
+// P-CSCF's port unless rport is 0 (any).
+bool add_filter(const Addr& local, const Addr& remote, uint16_t lport,
+                uint16_t rport, bool inbound, UINT8 weight, UINT64& id,
+                std::string& why) {
+    FWP_BYTE_ARRAY16 l6, r6;
+    FWPM_FILTER_CONDITION0 conds[4];
+    std::memset(conds, 0, sizeof(conds));
+    UINT32 n = 0;
 
+    conds[n].fieldKey = kCondLocalAddr;
+    conds[n].matchType = FWP_MATCH_EQUAL;
+    if (local.v6) {
+        std::memcpy(l6.byteArray16, local.v6b, 16);
+        conds[n].conditionValue.type = FWP_BYTE_ARRAY16_TYPE;
+        conds[n].conditionValue.byteArray16 = &l6;
+    } else {
+        conds[n].conditionValue.type = FWP_UINT32;
+        conds[n].conditionValue.uint32 = local.v4;
+    }
+    ++n;
+
+    conds[n].fieldKey = kCondRemoteAddr;
+    conds[n].matchType = FWP_MATCH_EQUAL;
+    if (remote.v6) {
+        std::memcpy(r6.byteArray16, remote.v6b, 16);
+        conds[n].conditionValue.type = FWP_BYTE_ARRAY16_TYPE;
+        conds[n].conditionValue.byteArray16 = &r6;
+    } else {
+        conds[n].conditionValue.type = FWP_UINT32;
+        conds[n].conditionValue.uint32 = remote.v4;
+    }
+    ++n;
+
+    conds[n].fieldKey = kCondLocalPort;
+    conds[n].matchType = FWP_MATCH_EQUAL;
+    conds[n].conditionValue.type = FWP_UINT16;
+    conds[n].conditionValue.uint16 = lport;
+    ++n;
+
+    if (rport) {
+        conds[n].fieldKey = kCondRemotePort;
+        conds[n].matchType = FWP_MATCH_EQUAL;
+        conds[n].conditionValue.type = FWP_UINT16;
+        conds[n].conditionValue.uint16 = rport;
+        ++n;
+    }
+
+    FWPM_FILTER0 filter;
+    std::memset(&filter, 0, sizeof(filter));
+    filter.displayData.name = const_cast<wchar_t*>(
+        inbound ? L"NekoIMS sec-agree in" : L"NekoIMS sec-agree out");
+    filter.action.type = FWP_ACTION_CALLOUT_TERMINATING;
+    if (local.v6) {
+        filter.layerKey = inbound ? kLayerInTransportV6
+                                  : kLayerOutTransportV6;
+        filter.action.calloutKey = inbound
+                                       ? kCalloutInTransportV6
+                                       : kCalloutOutTransportV6;
+    } else {
+        filter.layerKey = inbound ? kLayerInTransportV4
+                                  : kLayerOutTransportV4;
+        filter.action.calloutKey = inbound
+                                       ? kCalloutInTransportV4
+                                       : kCalloutOutTransportV4;
+    }
+    filter.weight.type = FWP_UINT8;
+    filter.weight.uint8 = weight;
+    filter.numFilterConditions = n;
+    filter.filterCondition = conds;
+
+    const DWORD res = FwpmFilterAdd0(g_engine, &filter, NULL, &id);
+    if (res != ERROR_SUCCESS) {
+        why = std::string("FwpmFilterAdd0 (") + (inbound ? "in" : "out") +
+              ") failed: " + werr(res);
+        return false;
+    }
+    return true;
+}
+
+// One inbound or outbound SA of a context.
+bool add_sa(UINT64 ctx, bool inbound, uint32_t spi, FWP_IP_VERSION ver,
+            const SecMech& m, const std::vector<uint8_t>& ikey,
+            const std::vector<uint8_t>& ck, std::string& why) {
+    IPSEC_SA_AUTH_AND_CIPHER_INFORMATION0 info;
+    std::memset(&info, 0, sizeof(info));
+    const bool sha1 = m.alg == "hmac-sha-1-96";
+    info.saAuthInformation.authTransform.authTransformId.authType =
+        sha1 ? NEKOIMS_AUTH_SHA_1 : NEKOIMS_AUTH_MD5;
+    info.saAuthInformation.authTransform.authTransformId.authConfig =
+        sha1 ? NEKOIMS_AUTH_CONFIG_HMAC_SHA_1_96
+             : NEKOIMS_AUTH_CONFIG_HMAC_MD5_96;
+    info.saAuthInformation.authKey.size = UINT32(ikey.size());
+    info.saAuthInformation.authKey.data = const_cast<UINT8*>(ikey.data());
+
+    IPSEC_SA0 sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.spi = spi;
+    if (m.ealg == "aes-cbc") {
+        info.saCipherInformation.cipherTransform.cipherTransformId
+            .cipherType = NEKOIMS_CIPHER_AES_128;
+        info.saCipherInformation.cipherTransform.cipherTransformId
+            .cipherConfig = NEKOIMS_CIPHER_CONFIG_CBC_AES_128;
+        info.saCipherInformation.cipherKey.size = UINT32(ck.size());
+        info.saCipherInformation.cipherKey.data = const_cast<UINT8*>(ck.data());
+        sa.saTransformType = NEKOIMS_TRANSFORM_ESP_AUTH_AND_CIPHER;
+        sa.espAuthAndCipherInformation = &info;
+    } else {
+        sa.saTransformType = NEKOIMS_TRANSFORM_ESP_AUTH;
+        sa.espAuthInformation = &info.saAuthInformation;
+    }
+
+    IPSEC_SA_BUNDLE0 bundle;
+    std::memset(&bundle, 0, sizeof(bundle));
+    bundle.lifetime.lifetimeSeconds = kLifetimeSeconds;
+    bundle.numSAs = 1;
+    bundle.saList = &sa;
+    bundle.ipVersion = ver;
+
+    DWORD res;
+    if (inbound) {
+        res = IPsecSaContextAddInbound0(g_engine, ctx, &bundle);
+    } else {
+        bundle.flags |= kAssumeUdpContextOutbound;
+        res = IPsecSaContextAddOutbound0(g_engine, ctx, &bundle);
+    }
+    if (res != ERROR_SUCCESS) {
+        char s[16];
+        std::snprintf(s, sizeof(s), "0x%08x", spi);
+        why = std::string(inbound ? "IPsecSaContextAddInbound0"
+                                  : "IPsecSaContextAddOutbound0") +
+              " (SPI " + s + ") failed: " + werr(res);
+        return false;
+    }
+    return true;
+}
+
+// Ids are kept in policies_ as "f:<filter id>" / "s:<SA context id>", so
+// ipsec.h stays the same on every platform.
+std::string tag(char kind, UINT64 id) {
+    std::ostringstream o;
+    o << kind << ':' << id;
+    return o.str();
+}
+
+}  // namespace
+
+bool IpsecSet::install(const std::string& local, const std::string& remote,
+                       uint16_t port, uint32_t spi_c, uint32_t spi_s,
+                       const SecMech& server, const std::vector<uint8_t>& ck,
+                       const std::vector<uint8_t>& ik, std::string& why) {
+    remove();
+
+    if (ik.size() != 16 || (server.ealg == "aes-cbc" && ck.size() != 16)) {
+        why = "AKA gave no 128-bit CK/IK";
+        return false;
+    }
+    Addr l, r;
+    if (!parse_addr(local, l) || !parse_addr(remote, r) || l.v6 != r.v6) {
+        why = "cannot parse " + local + " / " + remote;
+        return false;
+    }
+    if (!engine(why)) return false;
+
+    // TS 33.203 Annex I: hmac-sha-1-96 takes IK || 32 zero bits.
+    std::vector<uint8_t> ikey(ik);
+    if (server.alg == "hmac-sha-1-96") ikey.resize(20, 0);
+
+    struct Ctx {
+        uint16_t rport;    // P-CSCF port, outbound
+        uint16_t in_rport; // P-CSCF port, inbound filter (0: any)
+        uint32_t spi_out;  // the P-CSCF's
+        uint32_t spi_in;   // ours
+        UINT8 in_weight;
+    };
+    const Ctx ctxs[2] = {
+        {server.port_s, server.port_s, server.spi_s, spi_c, 5},
+        {server.port_c, 0, server.spi_c, spi_s, 10},
+    };
+    const FWP_IP_VERSION ver = l.v6 ? FWP_IP_VERSION_V6 : FWP_IP_VERSION_V4;
+
+    for (size_t i = 0; i < 2; ++i) {
+        const Ctx& c = ctxs[i];
+        UINT64 out_id = 0, in_id = 0, sa_id = 0;
+
+        if (!add_filter(l, r, port, c.rport, false, 10, out_id, why)) {
+            remove();
+            return false;
+        }
+        policies_.push_back(tag('f', out_id));
+        if (!add_filter(l, r, port, c.in_rport, true, c.in_weight, in_id,
+                        why)) {
+            remove();
+            return false;
+        }
+        policies_.push_back(tag('f', in_id));
+
+        IPSEC_TRAFFIC1 traffic;
+        std::memset(&traffic, 0, sizeof(traffic));
+        traffic.ipVersion = ver;
+        traffic.trafficType = IPSEC_TRAFFIC_TYPE_TRANSPORT;
+        traffic.ipsecFilterId = out_id;
+        traffic_addr(l, traffic.localV6Address, traffic.localV4Address);
+        traffic_addr(r, traffic.remoteV6Address, traffic.remoteV4Address);
+
+        DWORD res = IPsecSaContextCreate1(g_engine, &traffic, NULL, NULL,
+                                          &sa_id);
+        if (res != ERROR_SUCCESS) {
+            why = "IPsecSaContextCreate1 failed: " + werr(res);
+            remove();
+            return false;
+        }
+        policies_.push_back(tag('s', sa_id));
+
+        IPSEC_GETSPI1 getspi;
+        std::memset(&getspi, 0, sizeof(getspi));
+        getspi.inboundIpsecTraffic = traffic;
+        getspi.inboundIpsecTraffic.ipsecFilterId = in_id;
+        getspi.ipVersion = ver;
+        res = IPsecSaContextSetSpi0(g_engine, sa_id, &getspi, c.spi_in);
+        if (res != ERROR_SUCCESS) {
+            char s[16];
+            std::snprintf(s, sizeof(s), "0x%08x", c.spi_in);
+            why = std::string("IPsecSaContextSetSpi0 (") + s +
+                  ") failed: " + werr(res);
+            remove();
+            return false;
+        }
+
+        if (!add_sa(sa_id, true, c.spi_in, ver, server, ikey, ck, why) ||
+            !add_sa(sa_id, false, c.spi_out, ver, server, ikey, ck, why)) {
+            remove();
+            return false;
+        }
+    }
+
+    info("ipsec: WFP SAs up, %s/%s, %s:%u <-> %s:%u/%u, SPIs out "
+         "0x%08x/0x%08x in 0x%08x/0x%08x\n",
+         server.alg.c_str(), server.ealg.c_str(), local.c_str(), port,
+         remote.c_str(), server.port_s, server.port_c, server.spi_s,
+         server.spi_c, spi_c, spi_s);
+    return true;
+}
+
+void IpsecSet::remove() {
+    if (g_engine) {
+        // SA contexts first, then the filters they hang off.
+        for (int pass = 0; pass < 2; ++pass) {
+            for (size_t i = 0; i < policies_.size(); ++i) {
+                const std::string& p = policies_[i];
+                if (p.size() < 3 || p[0] != (pass ? 'f' : 's')) continue;
+                const UINT64 id = std::strtoull(p.c_str() + 2, NULL, 10);
+                if (pass)
+                    FwpmFilterDeleteById0(g_engine, id);
+                else
+                    IPsecSaContextDeleteById0(g_engine, id);
+            }
+        }
+    }
+    policies_.clear();
+    link_policies_.clear();
+    reqids_.clear();
+}
+
+std::string IpsecSet::stats() const {
+    if (!g_engine) return std::string();
+    std::string res;
+    for (size_t i = 0; i < policies_.size(); ++i) {
+        const std::string& p = policies_[i];
+        if (p.size() < 3 || p[0] != 's') continue;
+        IPSEC_SA_CONTEXT1* ctx = NULL;
+        const UINT64 id = std::strtoull(p.c_str() + 2, NULL, 10);
+        if (IPsecSaContextGetById1(g_engine, id, &ctx) != ERROR_SUCCESS ||
+            !ctx)
+            continue;
+        char line[128];
+        const UINT32 in = ctx->inboundSa && ctx->inboundSa->saBundle.numSAs
+                              ? ctx->inboundSa->saBundle.saList[0].spi
+                              : 0;
+        const UINT32 out = ctx->outboundSa && ctx->outboundSa->saBundle.numSAs
+                               ? ctx->outboundSa->saBundle.saList[0].spi
+                               : 0;
+        std::snprintf(line, sizeof(line),
+                      "  SA context %llu: in 0x%08x out 0x%08x\n",
+                      (unsigned long long)id, in, out);
+        res += line;
+        FwpmFreeMemory0(reinterpret_cast<void**>(&ctx));
+    }
+    // System-wide counters: WFP has no per-SA packet counts.
+    IPSEC_STATISTICS0 st;
+    std::memset(&st, 0, sizeof(st));
+    if (IPsecGetStatistics0(g_engine, &st) == ERROR_SUCCESS) {
+        char line[384];
+        const IPSEC_ESP_DROP_PACKET_STATISTICS0& d = st.espDropPacketStatistics;
+        std::snprintf(
+            line, sizeof(line),
+            "  esp drops: bad spi %u, decrypt %u, auth %u, replay %u, "
+            "sa not ready %u\n"
+            "  bytes: in %llu (transport %llu), out %llu (transport %llu)\n",
+            d.invalidSpisOnInbound, d.decryptionFailuresOnInbound,
+            d.authenticationFailuresOnInbound, d.replayCheckFailuresOnInbound,
+            d.saNotInitializedOnInbound,
+            (unsigned long long)st.inboundTrafficStatistics.authenticatedESPByteCount,
+            (unsigned long long)st.inboundTrafficStatistics.transportByteCount,
+            (unsigned long long)st.outboundTrafficStatistics.authenticatedESPByteCount,
+            (unsigned long long)st.outboundTrafficStatistics.transportByteCount);
+        res += line;
+    }
+    return res;
+}
+
+// Every set has its own filters and contexts here (no overwriting like
+// `ip xfrm policy update`), so there is nothing shared to forget.
 void IpsecSet::forget_shared(const IpsecSet&) {}
 
+// The session is dynamic: BFE drops a dead process's filters by itself.
 void IpsecSet::flush_stale() {}
 
 }  // namespace nekoims

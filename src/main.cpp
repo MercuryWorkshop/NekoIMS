@@ -234,14 +234,6 @@ bool load_settings(const std::string& path, Settings& out) {
         return false;
     }
 
-    // ipsec_windows.cpp has no SAs to install, so REGISTER could only fail
-    if (out.sec_agree && kPlatform == Platform::Windows) {
-        std::fprintf(stderr, "nekoims: %s: sec_agree (IMS IPsec, needed by "
-                     "this carrier) is only implemented on Linux\n",
-                     path.c_str());
-        return false;
-    }
-
     if (out.transport != "udp" && out.transport != "tcp") {
         std::fprintf(stderr, "nekoims: transport must be udp or tcp\n");
         return false;
