@@ -21,8 +21,10 @@
 // P-CSCF port and outweighs context S's, which only exists because WFP needs
 // an inbound filter to set an SPI on.
 //
-// Everything lives in a dynamic WFP session: if NekoIMS dies, BFE removes
-// the filters with it.
+// IPsecSaContext* calls are refused from a dynamic WFP session
+// (FWP_E_DYNAMIC_SESSION_IN_PROGRESS), so the session is a plain one, as in
+// strongSwan. Our filters carry a provider of our own instead, which
+// flush_stale() uses to find what a previous run left behind.
 //
 // Needs Administrator (start.ps1 already elevates) and the Base Filtering
 // Engine service (BFE, on by default).
@@ -95,9 +97,13 @@ const GUID kCalloutOutTransportV4 = {
 const GUID kCalloutOutTransportV6 = {
     0x38d87722, 0xad83, 0x4f11, {0xa9, 0x1f, 0xdf, 0x0f, 0xb0, 0x77, 0x22, 0x5b}};
 
-// kSessionDynamic, kAssumeUdpContextOutbound
-const UINT32 kSessionDynamic = 0x00000001;
+// IPSEC_SA_BUNDLE_FLAG_ASSUME_UDP_CONTEXT_OUTBOUND
 const UINT32 kAssumeUdpContextOutbound = 1u << 11;
+const DWORD kErrAlreadyExists = 0x80320009;  // FWP_E_ALREADY_EXISTS
+
+// Our WFP provider ("NekoIMS sec-agree"), not persistent.
+GUID kProvider = {
+    0x4e4b494d, 0x5365, 0x6341, {0x9a, 0x67, 0x72, 0x65, 0x65, 0x33, 0x32, 0x39}};
 
 HANDLE g_engine = NULL;
 
@@ -107,7 +113,7 @@ std::string werr(DWORD res) {
     return buf;
 }
 
-// Opens the shared dynamic session once.
+// Opens the shared session and registers our provider, once.
 bool engine(std::string& why) {
     if (g_engine) return true;
     FWPM_SESSION0 session;
@@ -115,13 +121,23 @@ bool engine(std::string& why) {
     session.displayData.name = const_cast<wchar_t*>(L"NekoIMS sec-agree");
     session.displayData.description =
         const_cast<wchar_t*>(L"NekoIMS IMS IPsec (TS 33.203)");
-    session.flags = kSessionDynamic;
-    const DWORD res =
+    DWORD res =
         FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, &session, &g_engine);
     if (res != ERROR_SUCCESS) {
         g_engine = NULL;
         why = "FwpmEngineOpen0 failed: " + werr(res) +
               " (Administrator and the BFE service are needed)";
+        return false;
+    }
+    FWPM_PROVIDER0 provider;
+    std::memset(&provider, 0, sizeof(provider));
+    provider.providerKey = kProvider;
+    provider.displayData.name = const_cast<wchar_t*>(L"NekoIMS sec-agree");
+    res = FwpmProviderAdd0(g_engine, &provider, NULL);
+    if (res != ERROR_SUCCESS && res != kErrAlreadyExists) {
+        why = "FwpmProviderAdd0 failed: " + werr(res);
+        FwpmEngineClose0(g_engine);
+        g_engine = NULL;
         return false;
     }
     return true;
@@ -211,6 +227,7 @@ bool add_filter(const Addr& local, const Addr& remote, uint16_t lport,
     filter.displayData.name = const_cast<wchar_t*>(
         inbound ? L"NekoIMS sec-agree in" : L"NekoIMS sec-agree out");
     filter.action.type = FWP_ACTION_CALLOUT_TERMINATING;
+    filter.providerKey = &kProvider;
     if (local.v6) {
         filter.layerKey = inbound ? kLayerInTransportV6
                                   : kLayerOutTransportV6;
@@ -473,7 +490,65 @@ std::string IpsecSet::stats() const {
 // `ip xfrm policy update`), so there is nothing shared to forget.
 void IpsecSet::forget_shared(const IpsecSet&) {}
 
-// The session is dynamic: BFE drops a dead process's filters by itself.
-void IpsecSet::flush_stale() {}
+// Leftovers of a run that died before remove(): our provider's filters, and
+// the SA contexts built on them (those first, a filter in use won't go).
+void IpsecSet::flush_stale() {
+    std::string why;
+    if (!engine(why)) return;
+
+    std::vector<UINT64> stale;
+    HANDLE h = NULL;
+    if (FwpmFilterCreateEnumHandle0(g_engine, NULL, &h) == ERROR_SUCCESS) {
+        for (;;) {
+            FWPM_FILTER0** f = NULL;
+            UINT32 n = 0;
+            if (FwpmFilterEnum0(g_engine, h, 64, &f, &n) != ERROR_SUCCESS ||
+                !n) {
+                if (f) FwpmFreeMemory0(reinterpret_cast<void**>(&f));
+                break;
+            }
+            for (UINT32 i = 0; i < n; ++i)
+                if (f[i]->providerKey &&
+                    IsEqualGUID(*f[i]->providerKey, kProvider))
+                    stale.push_back(f[i]->filterId);
+            FwpmFreeMemory0(reinterpret_cast<void**>(&f));
+        }
+        FwpmFilterDestroyEnumHandle0(g_engine, h);
+    }
+    if (stale.empty()) return;
+
+    std::vector<UINT64> ctxs;
+    h = NULL;
+    if (IPsecSaContextCreateEnumHandle0(g_engine, NULL, &h) == ERROR_SUCCESS) {
+        for (;;) {
+            IPSEC_SA_CONTEXT1** c = NULL;
+            UINT32 n = 0;
+            if (IPsecSaContextEnum1(g_engine, h, 64, &c, &n) != ERROR_SUCCESS ||
+                !n) {
+                if (c) FwpmFreeMemory0(reinterpret_cast<void**>(&c));
+                break;
+            }
+            for (UINT32 i = 0; i < n; ++i) {
+                const IPSEC_SA_DETAILS1* d[2] = {c[i]->inboundSa,
+                                                 c[i]->outboundSa};
+                bool ours = false;
+                for (int k = 0; k < 2 && !ours; ++k) {
+                    if (!d[k] || !d[k]->transportFilter) continue;
+                    for (size_t j = 0; j < stale.size() && !ours; ++j)
+                        ours = stale[j] == d[k]->transportFilter->filterId;
+                }
+                if (ours) ctxs.push_back(c[i]->saContextId);
+            }
+            FwpmFreeMemory0(reinterpret_cast<void**>(&c));
+        }
+        IPsecSaContextDestroyEnumHandle0(g_engine, h);
+    }
+    for (size_t i = 0; i < ctxs.size(); ++i)
+        IPsecSaContextDeleteById0(g_engine, ctxs[i]);
+    for (size_t i = 0; i < stale.size(); ++i)
+        FwpmFilterDeleteById0(g_engine, stale[i]);
+    info("ipsec: removed %u stale WFP filter(s), %u SA context(s)\n",
+         unsigned(stale.size()), unsigned(ctxs.size()));
+}
 
 }  // namespace nekoims
