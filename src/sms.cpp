@@ -96,6 +96,23 @@ bool Sms::request_handler(const struct sip_msg* msg, void* arg) {
     return static_cast<Sms*>(arg)->on_request(msg);
 }
 
+// Who sent an SMS: TS 24.341 5.3.2.4 has the reply go to the SIP URI in the
+// P-Asserted-Identity (the IP-SM-GW). From can be the bare home domain
+// (SFR: sip:ims.mnc010.mcc208.3gppnetwork.org:5060), which answers 481.
+static std::string sms_sender(const struct sip_msg* msg) {
+    const struct sip_hdr* h =
+        sip_msg_hdr(msg, SIP_HDR_P_ASSERTED_IDENTITY);
+    if (h) {
+        std::string v = pl_str(h->val);
+        const size_t a = v.find('<'), b = v.find('>');
+        if (a != std::string::npos && b != std::string::npos && b > a)
+            v = v.substr(a + 1, b - a - 1);
+        if (v.compare(0, 4, "sip:") == 0 || v.compare(0, 5, "sips:") == 0)
+            return v;
+    }
+    return pl_str(msg->from.auri);
+}
+
 bool Sms::on_request(const struct sip_msg* msg) {
     if (pl_strcmp(&msg->met, "MESSAGE")) return false;
 
@@ -136,7 +153,7 @@ bool Sms::on_request(const struct sip_msg* msg) {
 
     if (ok) {
         last_format_ = format;
-        smsc_uri_ = pl_str(msg->from.auri);
+        smsc_uri_ = sms_sender(msg);
         if (!m.smsc.empty()) smsc_number_ = m.smsc;
     }
 
@@ -386,7 +403,7 @@ int Sms::send_message(const std::string& uri, const struct uri* route,
 // the SMS (the SMSC/IP-SM-GW), routed like any other request from us.
 void Sms::send_ack(const struct sip_msg* msg, sms::Format f,
                    const std::vector<uint8_t>& body) {
-    const std::string to = pl_str(msg->from.auri);
+    const std::string to = sms_sender(msg);
 
     struct uri route;
     struct pl pl;

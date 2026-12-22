@@ -11,6 +11,7 @@ namespace {
 const uint32_t kMinRefresh = 30;  // seconds
 const uint32_t kRetryBase = 30;   // seconds, doubled per failure
 const uint32_t kRetryMax = 600;
+const uint32_t kSaRefreshMargin = 7200;  // s before an SA lifetime ends
 const uint64_t kStopTimeoutMs = 8000;
 const unsigned kMaxAuthFailures = 2;
 
@@ -142,9 +143,17 @@ void ImsRegistration::new_dialog() {
     cseq_ = rand_u16();
 }
 
+// Windows' IPsecSaContextSetSpi0 refuses odd inbound SPIs
+// (FWP_E_INVALID_PARAMETER), so they are even there.
 void ImsRegistration::new_spis() {
-    do spi_c_ = rand_u32(); while (spi_c_ < 0x100);
-    do spi_s_ = rand_u32(); while (spi_s_ < 0x100 || spi_s_ == spi_c_);
+#ifdef _WIN32
+    const uint32_t mask = ~uint32_t(1);
+#else
+    const uint32_t mask = ~uint32_t(0);
+#endif
+    do spi_c_ = rand_u32() & mask; while (spi_c_ < 0x100);
+    do spi_s_ = rand_u32() & mask;
+    while (spi_s_ < 0x100 || spi_s_ == spi_c_);
 }
 
 void ImsRegistration::set_route(const std::string& route) {
@@ -344,6 +353,7 @@ void ImsRegistration::on_ok(const struct sip_msg* msg) {
     sent_credentials_ = false;
     auth_failures_ = 0;
     retry_count_ = 0;
+    ipsec_retries_ = 0;
 
     if (stopping_) {
         info("ims: deregistered\n");
@@ -631,15 +641,34 @@ void ImsRegistration::fail(const char* why) {
     std::memset(curr_resp_, 0x00, sizeof(curr_resp_));
     drop_ipsec();
     new_dialog();
+    // Fresh SPIs and a fresh WFP session for the retry: an SPI or a leftover
+    // the network stack still holds would otherwise fail every retry the
+    // same way.
+    if (cfg_.sec_agree) {
+        IpsecSet::reset();
+        new_spis();
+    }
 
     if (stopping_) {
         finish_stop();
         return;
     }
 
-    uint32_t delay = kRetryBase << (retry_count_ < 5 ? retry_count_ : 5);
-    if (delay > kRetryMax) delay = kRetryMax;
-    ++retry_count_;
+    uint32_t delay;
+    // Windows refuses some SA sets now and then (see ipsec_windows.cpp);
+    // a new REGISTER with new SPIs usually goes through, no need to wait.
+    // SFR also answers spi-c=1;spi-s=0 once in a while (after the SAs
+    // timed out on our side), then a proper Security-Server right after.
+    if (cfg_.sec_agree && ipsec_retries_ < 5 &&
+        (!std::strcmp(why, "ipsec") ||
+         !std::strcmp(why, "no usable Security-Server"))) {
+        ++ipsec_retries_;
+        delay = 2;
+    } else {
+        delay = kRetryBase << (retry_count_ < 5 ? retry_count_ : 5);
+        if (delay > kRetryMax) delay = kRetryMax;
+        ++retry_count_;
+    }
 
     warning("ims: registration failed (%s), retrying in %u s\n", why, delay);
     tmr_start(&tmr_, delay * 1000ULL, timer_handler, this);
@@ -649,6 +678,28 @@ void ImsRegistration::timer_handler(void* arg) {
     ImsRegistration* self = static_cast<ImsRegistration*>(arg);
     int err;
     self->expires_ = self->cfg_.expires;
+
+    // Windows drops SAs after a fixed lifetime (8 h), and the P-CSCF
+    // re-REGISTERs without a new challenge, so nothing would replace them:
+    // put the same ones back in time. The margin covers the re-REGISTER
+    // interval (about 50 min here).
+    if (self->cfg_.sec_agree && self->active_ && IpsecSet::lifetime()) {
+        const uint64_t life_ms = IpsecSet::lifetime() * 1000ULL;
+        const uint64_t margin_ms =
+            life_ms / 2 < kSaRefreshMargin * 1000ULL ? life_ms / 2
+                                                     : kSaRefreshMargin * 1000ULL;
+        if (self->active_->age_ms() + margin_ms >= life_ms) {
+            std::string why;
+            if (!self->active_->reinstall(why)) {
+                warning("ims: ipsec: renewing the SAs failed: %s\n",
+                        why.c_str());
+                self->fail("ipsec");
+                return;
+            }
+            info("ims: ipsec: SAs renewed before their %u s lifetime\n",
+                 IpsecSet::lifetime());
+        }
+    }
 
     // re-REGISTER with cached auth info for ipsec-3gpp
     if (self->cfg_.sec_agree && self->curr_nc_ > 0)
