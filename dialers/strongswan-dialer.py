@@ -984,7 +984,8 @@ def main():
                     help="MNC digits in the IMSI (default: 3 for NANP, else 2)")
     ap.add_argument("--apn", default=None, help="APN (default: bundle or ims)")
     ap.add_argument("--remote-id", default=None,
-                    help="IDr to send (default: the APN)")
+                    help="IDr to send (default: bundle epdg_remote_id, "
+                         "else the APN)")
     ap.add_argument("--no-encap", action="store_true",
                     help="send raw ESP when there is no NAT instead of "
                          "always encapsulating it in UDP 4500 (not on "
@@ -1142,7 +1143,8 @@ def main():
             log(f"loaded {n} CA certificates")
 
         def load_conn():
-            cmd.load_conn(connection(epdg, identity, args.remote_id or apn,
+            cmd.load_conn(connection(epdg, identity, args.remote_id or
+                                     bundle.get("epdg_remote_id") or apn,
                                      remote_auth, bundle,
                                      encap=not args.no_encap,
                                      family=args.epdg_family))
