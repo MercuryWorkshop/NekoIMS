@@ -86,6 +86,35 @@ std::string security_client(uint32_t spi_c, uint32_t spi_s, uint16_t port) {
     return s;
 }
 
+void IpsecSet::remember(const std::string& local, const std::string& remote,
+                        uint16_t port, uint32_t spi_c, uint32_t spi_s,
+                        const SecMech& server, const std::vector<uint8_t>& ck,
+                        const std::vector<uint8_t>& ik) {
+    args_.local = local;
+    args_.remote = remote;
+    args_.port = port;
+    args_.spi_c = spi_c;
+    args_.spi_s = spi_s;
+    args_.server = server;
+    args_.ck = ck;
+    args_.ik = ik;
+    installed_ms_ = tmr_jiffies();
+}
+
+uint64_t IpsecSet::age_ms() const {
+    return installed_ms_ ? tmr_jiffies() - installed_ms_ : 0;
+}
+
+bool IpsecSet::reinstall(std::string& why) {
+    if (!installed_ms_) {
+        why = "nothing installed";
+        return false;
+    }
+    const Args a = args_;  // install() remembers again
+    return install(a.local, a.remote, a.port, a.spi_c, a.spi_s, a.server,
+                   a.ck, a.ik, why);
+}
+
 }  // namespace nekoims
 
 #ifdef _WIN32

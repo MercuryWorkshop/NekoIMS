@@ -1,0 +1,74 @@
+diff --git a/modules/amr/amr.c b/modules/amr/amr.c
+--- a/modules/amr/amr.c
++++ b/modules/amr/amr.c
+@@ -154,6 +154,15 @@
+ #endif
+ 	}
+ 
++	/* Never above our own mode-set either: the answer may leave it out,
++	 * and a network that offers none may still only carry those modes */
++	if (amr_ac->mode_set[0]) {
++		char ms[48];
++
++		re_snprintf(ms, sizeof(ms), "mode-set=%s", amr_ac->mode_set);
++		st->mode = amr_mode_set_max(ms, st->mode);
++	}
++
+ 	debug("amr: %s encoder mode %d (fmtp \"%s\")\n", ac->name,
+ 	      st->mode, fmtp ? fmtp : "");
+ 
+@@ -452,9 +461,13 @@
+ 	int err = 0;
+ 
+ #ifdef AMR_WB
++	(void)conf_get_str(conf_cur(), "amr_wb_mode_set", amr_wb.mode_set,
++			   sizeof(amr_wb.mode_set));
+ 	aucodec_register(baresip_aucodecl(), (struct aucodec *) &amr_wb);
+ #endif
+ #ifdef AMR_NB
++	(void)conf_get_str(conf_cur(), "amr_mode_set", amr_nb.mode_set,
++			   sizeof(amr_nb.mode_set));
+ 	aucodec_register(baresip_aucodecl(), (struct aucodec *) &amr_nb);
+ #endif
+ 
+diff --git a/modules/amr/amr.h b/modules/amr/amr.h
+--- a/modules/amr/amr.h
++++ b/modules/amr/amr.h
+@@ -8,6 +8,7 @@
+ 	struct aucodec ac;
+ 	bool aligned;
+ 	uint8_t *be_dec_arr;
++	char mode_set[32];  /**< Local mode-set (config), "" for all */
+ };
+ 
+ bool amr_octet_align(const char *fmtp);
+diff --git a/modules/amr/sdp.c b/modules/amr/sdp.c
+--- a/modules/amr/sdp.c
++++ b/modules/amr/sdp.c
+@@ -82,16 +82,23 @@
+ 	if (!mb || !fmt || !amr_ac)
+ 		return 0;
+ 
+-	/* An answer repeats the offer's mode-set (RFC 4867 8.3.1) */
++	/* An answer repeats the offer's mode-set (RFC 4867 8.3.1); an offer,
++	 * or an answer to an offer without one, carries ours if configured */
+ 	if (!offer)
+ 		has_ms = mode_set_get(fmt->rparams, &ms);
++	if (!has_ms && amr_ac->mode_set[0]) {
++		pl_set_str(&ms, amr_ac->mode_set);
++		has_ms = true;
++	}
+ 
+ 	if (!amr_ac->aligned && !has_ms)
+ 		return 0;
+ 
+-	return mbuf_printf(mb, "a=fmtp:%s %s%s%r\r\n", fmt->id,
++	return mbuf_printf(mb, "a=fmtp:%s %s%s%r%s\r\n", fmt->id,
+ 			   amr_ac->aligned ? "octet-align=1" : "",
+ 			   amr_ac->aligned && has_ms ? ";mode-set=" :
+ 			   has_ms ? "mode-set=" : "",
+-			   &ms);
++			   &ms,
++			   offer && amr_ac->mode_set[0] ?
++			   ";mode-change-capability=2;max-red=0" : "");
+ }

@@ -47,6 +47,11 @@ struct Settings {
     // in incoming offers) needs them left out, e.g. "PCMU": answers follow
     // the offer's codec order, not this one.
     std::string audio_codecs = "AMR-WB/16000,AMR/8000,PCMU,PCMA";
+    // AMR modes we offer and send ("0,1,2"), empty for all. Some networks
+    // (SFR) take an AMR-WB call without a mode-set but carry no audio while
+    // we send mode 8; VoLTE handsets offer 0,1,2 (GSMA IR.92).
+    std::string amr_wb_mode_set;
+    std::string amr_mode_set;
     std::string aka_app = "isim";  // SIM application for IMS AKA
     std::string sip_listen;    // optional, overrides sip_port
     unsigned sip_port = 5060;  // local SIP port on every address
@@ -174,6 +179,8 @@ bool load_settings(const std::string& path, Settings& out) {
         out.sec_agree = j.value("sec_agree", out.sec_agree);
         out.aka_app = j.value("aka_app", out.aka_app);
         out.audio_codecs = j.value("audio_codecs", out.audio_codecs);
+        out.amr_wb_mode_set = j.value("amr_wb_mode_set", out.amr_wb_mode_set);
+        out.amr_mode_set = j.value("amr_mode_set", out.amr_mode_set);
         if (out.aka_app != "isim" && out.aka_app != "usim") {
             std::fprintf(stderr,
                          "nekoims: %s: \"aka_app\" must be \"isim\" or "
@@ -231,14 +238,6 @@ bool load_settings(const std::string& path, Settings& out) {
     } catch (const nlohmann::json::exception& e) {
         std::fprintf(stderr, "nekoims: bad config '%s': %s\n", path.c_str(),
                      e.what());
-        return false;
-    }
-
-    // ipsec_windows.cpp has no SAs to install, so REGISTER could only fail
-    if (out.sec_agree && kPlatform == Platform::Windows) {
-        std::fprintf(stderr, "nekoims: %s: sec_agree (IMS IPsec, needed by "
-                     "this carrier) is only implemented on Linux\n",
-                     path.c_str());
         return false;
     }
 
@@ -313,6 +312,11 @@ std::string baresip_config(const Settings& s) {
     if (!s.ifname.empty() && (!s.b2bua || !s.b2bua_cfg.listen.empty()))
         c << "net_interface\t" << s.ifname << "\n";
     if (s.pcscf.find(':') != std::string::npos) c << "net_prefer_ipv6\tyes\n";
+    // Read by the amr module (patches/baresip/0004)
+    if (!s.amr_wb_mode_set.empty())
+        c << "amr_wb_mode_set\t" << s.amr_wb_mode_set << "\n";
+    if (!s.amr_mode_set.empty())
+        c << "amr_mode_set\t" << s.amr_mode_set << "\n";
 
     if (s.b2bua) {
         // Both legs of a call are cross-connected through aubridge, which
