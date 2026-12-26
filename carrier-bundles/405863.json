@@ -1,0 +1,23 @@
+{
+  "name": "Reliance Jio (International)",
+  "mccmnc": "405863",
+  "domain": "ims.mnc863.mcc405.3gppnetwork.org",
+  "epdg": "InternationalVoWiFi.jio.com",
+  "epdg_remote_id": "keyid:ims",
+  "epdg_auth": "eap",
+  "apn": "ims",
+  "transport": "udp",
+  "pcscf_port": 5060,
+  "sec_agree": true,
+  "expires": 600000,
+  "sms": {
+    "format": "3gpp"
+  },
+  "notes": [
+    "For use while roaming outside India. Tested only while roaming, with a 405863 SIM over strongSwan + NekoIMS: the SWu tunnel, IMS registration with sec-agree/IPsec and SMS work. Calls are untested.",
+    "epdg is Jio's international VoWiFi gateway, InternationalVoWiFi.jio.com. The domestic one is vowifi.jio.com, which is untested.",
+    "The ePDG authenticates with EAP only. It expects the APN as a KEY_ID remote identity (not an FQDN), hence epdg_remote_id keyid:ims.",
+    "This covers IMSIs starting 405863 only. Other Jio circles have their own MCC/MNC and IMS domain.",
+    "Settings are based on the Google carrier profile for Jio on a Pixel 9 (rjio_in-79000000015.24). transport is fixed to udp, although the Pixel switches to TCP for large SIP messages; that matters mostly for calls."
+  ]
+}
