@@ -1,0 +1,26 @@
+{
+  "name": "vodafone UK",
+  "mccmnc": "23415",
+  "domain": "ims.mnc015.mcc234.3gppnetwork.org",
+  "epdg": "epdg.epc.mnc015.mcc234.pub.3gppnetwork.org",
+  "sec_agree": true,
+  "sms": {
+    "format": "3gpp",
+    "smsc": "+447785016005"
+  },
+  "contact_features": [
+    "+g.3gpp.mid-call",
+    "+g.3gpp.srvcc-alerting",
+    "+g.3gpp.ps2cs-srvcc-orig-pre-alerting",
+    "+g.3gpp.smsip"
+  ],
+  "p_access_network_info": "IEEE-802.11;country=GB;i-wlan-node-id=ffffffffffff",
+  "notes": [
+    "this shit REQUIRES sec-agree else you will get hit with a Extension Required error(?????)",
+    "not tested on volte only vowifi #PleaseBuyMeAModem",
+    "imei or msisdn value doesnt seem to be required",
+    "inbound and outbound SMS working!!! YAY! (outbound: https://tilde.green/~skelekitten/sms.png, inbound: https://tilde.green/~skelekitten/inboundsms.png)",
+    "inbound calls tested working (no audio tested cause i dont have audio working on baresip and b2bua doesnt work) but outbound calls fail with session closed: Connection timed out [110]",
+    "contact_features stolen from some carrier bundle i found for vf uk"
+  ]
+}
