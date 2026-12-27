@@ -71,8 +71,32 @@ class IpsecSet {
 
     // Leftovers of a previous run (our reqid range) in this netns.
     static void flush_stale();
+    // Drops OS-side state kept between sets (Windows: the WFP session and
+    // the IPv6 byte order guess) after a failed install, then flush_stale().
+    static void reset();
+
+    // Seconds the OS keeps these SAs (0: until removed), and the age of
+    // this set. Windows can't hold them for a whole registration.
+    static uint32_t lifetime();
+    uint64_t age_ms() const;
+    // The same SAs again (same SPIs and keys) with a fresh OS lifetime; the
+    // P-CSCF's side is unaffected.
+    bool reinstall(std::string& why);
 
    private:
+    void remember(const std::string& local, const std::string& remote,
+                  uint16_t port, uint32_t spi_c, uint32_t spi_s,
+                  const SecMech& server, const std::vector<uint8_t>& ck,
+                  const std::vector<uint8_t>& ik);
+    struct Args {
+        std::string local, remote;
+        uint16_t port = 0;
+        uint32_t spi_c = 0, spi_s = 0;
+        SecMech server;
+        std::vector<uint8_t> ck, ik;
+    } args_;
+    uint64_t installed_ms_ = 0;
+
     std::vector<uint32_t> reqids_;
     std::vector<std::string> policies_;  // "ip xfrm policy delete" args
     std::vector<std::string> link_policies_;  // same, in the link netns

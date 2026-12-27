@@ -127,6 +127,7 @@ class ImsRegistration {
     uint32_t expires_;            // value sent in the next REGISTER
     unsigned auth_failures_ = 0;  // consecutive 401s to our credentials
     unsigned retry_count_ = 0;
+    unsigned ipsec_retries_ = 0;  // quick retries after an SA install failure
     bool sent_credentials_ = false;
     bool registered_ = false;
     uint32_t curr_nc_ = 0;
