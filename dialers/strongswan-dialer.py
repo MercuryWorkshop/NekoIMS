@@ -984,8 +984,10 @@ def main():
                     help="MNC digits in the IMSI (default: 3 for NANP, else 2)")
     ap.add_argument("--apn", default=None, help="APN (default: bundle or ims)")
     ap.add_argument("--remote-id", default=None,
-                    help="IDr to send (default: bundle epdg_remote_id, "
-                         "else the APN)")
+                    help="IDr to send (default: bundle APN)")
+    ap.add_argument("--idr-key-id", action="store_true",
+                    help="Send RFC 7296 IDr payload as ID_KEY_ID instead of "
+                         "default ID_FQDN.")
     ap.add_argument("--no-encap", action="store_true",
                     help="send raw ESP when there is no NAT instead of "
                          "always encapsulating it in UDP 4500 (not on "
@@ -1085,6 +1087,16 @@ def main():
     epdg = args.epdg or bundle.get("epdg") or \
         f"epdg.epc.mnc{mnc.zfill(3)}.mcc{mcc}.pub.3gppnetwork.org"
     apn = args.apn or bundle.get("apn", "ims")
+    remote_idr = args.remote_id or apn
+    idr_key_id = args.idr_key_id or bundle.get("idr_key_id", False)
+
+    # Set RFC 7296 ID Type for Strongswan IDr according to idr-key-id:
+    # ID_FQDN if false (default), or ID_KEY_ID if true.
+    if idr_key_id:
+        remote_idr=f"keyid:{remote_idr}"
+    else:
+        remote_idr=f"fqdn:{remote_idr}"
+
     identity = nai(imsi, mcc, mnc)
     log(f"IMSI {imsi}, identity {identity}, ePDG {epdg}, APN {apn}")
 
@@ -1143,8 +1155,7 @@ def main():
             log(f"loaded {n} CA certificates")
 
         def load_conn():
-            cmd.load_conn(connection(epdg, identity, args.remote_id or
-                                     bundle.get("epdg_remote_id") or apn,
+            cmd.load_conn(connection(epdg, identity, remote_idr,
                                      remote_auth, bundle,
                                      encap=not args.no_encap,
                                      family=args.epdg_family))
