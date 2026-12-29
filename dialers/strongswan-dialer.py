@@ -942,12 +942,20 @@ def local_vips(session, conn) -> list[str]:
 
 
 def wait_down(events):
-    """Block until our IKE SA goes away. On Windows in a thread: Ctrl-C
+    """Block until one of our IKE SAs goes away. On Windows in a thread: Ctrl-C
     (and --lifeline) can't interrupt a blocking recv() there."""
+    conns = [CONN, CBS_CONN]
+
     def listen():
-        for kind, msg in events.listen(["ike-updown"]):
-            if CONN in msg and s(msg.get("up", b"no")) != "yes":
-                return
+        listen_gen = events.listen(["ike-updown"])
+        for kind, msg in listen_gen:
+            conns = [CONN, CBS_CONN]
+            if (
+                any(conn in msg for conn in conns)
+                and s(msg.get("up", b"no")) != "yes"
+            ):
+                listen_gen.close()
+                break
 
     if not WINDOWS:
         listen()
