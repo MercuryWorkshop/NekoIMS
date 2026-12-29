@@ -1229,7 +1229,7 @@ def main():
         while True:
             logs = []
             try:
-                pcscfs = initiate(cmd, logs, (True if cbs_apn else False))
+                pcscfs = initiate(cmd, logs, bool(cbs_apn))
             except Exception as e:  # vici.exception.CommandException
                 log(f"initiate failed: {e}")
                 charon.check()
@@ -1276,7 +1276,7 @@ def main():
                                      "ifname": args.ifname,
                                      "ims_vips": ims_vips, "pcscf": pcscfs,
                                      "cbs_vips": (
-                                         cbs_vips if cbs_vips else "N/A"
+                                         cbs_vips or "N/A"
                                      ),
                                      "epdg": epdg, "imsi": imsi})
             write_pcscf(pcscf_path, pcscfs)
