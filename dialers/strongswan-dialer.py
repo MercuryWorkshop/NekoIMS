@@ -55,6 +55,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import base64
+import copy
 import glob
 import hashlib
 import http.client
@@ -100,9 +101,13 @@ CHARON_CANDIDATES = () if WINDOWS else (
 # Windows: the system's trusted roots, see load_cas()
 CA_BUNDLE_DEFAULT = None if WINDOWS else "/etc/ssl/certs/ca-certificates.crt"
 
-CONN = "epdg"
+CONN = "epdg-ims"
 CHILD = "ims"
+CBS_CONN = "epdg-cbs"
+CBS_CHILD = "cbs"
+
 IF_ID = 0x4e4b  # "NK"
+CBS_IF_ID = 0x4342 # "CB"
 
 # MCCs in the North American Numbering Plan use 3-digit MNCs.
 NANP_MCCS = {"302"} | {str(m) for m in range(310, 317)}
@@ -124,7 +129,8 @@ BASE_PLUGINS = ["random", "nonce", "openssl",
                 "pkcs1", "pkcs8", "constraints", "hmac", "kdf",
                 "fips-prf",  # EAP-AKA's PRF_FIPS_SHA1_160
                 "kernel-netlink", "socket-default", "vici",
-                "eap-identity", "eap-aka"]
+                "eap-identity", "eap-aka",
+                "resolve"]
 if WINDOWS:
     # IP Helper for addresses and routes, Winsock for IKE, userspace ESP on
     # a Wintun adapter. No openssl: the build has the built-in crypto only.
@@ -268,8 +274,9 @@ def ip(*args, check=True):
                           text=True)
 
 
+# TODO: CBS is only supported with the linux Tunnel class.
 class Tunnel:
-    """XFRM interface carrying if_id IF_ID, living in `netns`.
+    """XFRM interface living in `netns`.
 
     With an empty netns the interface stays in the current namespace (e.g. a
     container that also has to reach a LAN): traffic from the tunnel address
@@ -277,10 +284,10 @@ class Tunnel:
     only if there is no other one, so the LAN side and IKE keep their routes.
     """
 
-    def __init__(self, netns: str, ifname: str, mtu: int):
+    def __init__(self, netns: str, ifname: str, mtu: int, if_id: int):
         self.netns, self.ifname, self.mtu = netns, ifname, mtu
+        self.if_id = if_id
         self.vips: list[str] = []
-        self.main_v6_default = False
 
     def _ip(self, *args, check=True):
         ns = ("-n", self.netns) if self.netns else ()
@@ -290,45 +297,46 @@ class Tunnel:
         if self.netns and self.netns not in ip("netns", "list").stdout.split():
             ip("netns", "add", self.netns)
         self._ip("link", "del", self.ifname, check=False)
-        ip("link", "add", self.ifname, "type", "xfrm", "if_id", hex(IF_ID))
+        ip("link", "add", self.ifname, "type", "xfrm", "if_id", hex(self.if_id))
         if self.netns:
             ip("link", "set", self.ifname, "netns", self.netns)
             self._ip("link", "set", "lo", "up")
         self._ip("link", "set", self.ifname, "mtu", str(self.mtu), "up")
 
-    def configure(self, vips: list[str]):
+    def configure(self, vips: list[str], try_default: bool = False):
         self.unconfigure()
         for vip in vips:
             v6 = ":" in vip
             fam = "-6" if v6 else "-4"
             self._ip("addr", "add", f"{vip}/{128 if v6 else 32}",
                      "dev", self.ifname)
-            if self.netns:
-                self._ip(fam, "route", "replace", "default", "dev",
-                         self.ifname)
-                continue
-            ip(fam, "rule", "add", "from", vip, "lookup", str(IF_ID),
-               "priority", str(IF_ID))
-            ip(fam, "route", "replace", "default", "dev", self.ifname,
-               "table", str(IF_ID))
-            if v6 and not ip("-6", "route", "show", "default").stdout.strip():
-                ip("-6", "route", "add", "default", "dev", self.ifname)
-                self.main_v6_default = True
+            self._ip(fam, "rule", "add", "from", vip, "lookup", str(self.if_id),
+                     "priority", str(self.if_id))
+            self._ip(fam, "route", "replace", "default", "dev", self.ifname,
+                     "table", str(self.if_id))
+            # Inside the loop so we can try for both v4/v6 default if we have
+            # dual-stack VIPs.
+            if try_default:
+                self._ip(fam, "route", "add", "default", "dev", self.ifname,
+                         check=False)
         self.vips = vips
 
     def unconfigure(self):
-        self._ip("addr", "flush", "dev", self.ifname, check=False)
-        if self.netns:
-            return
-        for vip in self.vips:
-            fam = "-6" if ":" in vip else "-4"
-            ip(fam, "rule", "del", "from", vip, "lookup", str(IF_ID),
-               check=False)
-            ip(fam, "route", "flush", "table", str(IF_ID), check=False)
-        if self.main_v6_default:
-            ip("-6", "route", "del", "default", "dev", self.ifname,
-               check=False)
-            self.main_v6_default = False
+        iname = str(self.ifname)
+        inum  = str(self.if_id)
+        self._ip("addr", "flush", "dev", iname, check=False)
+        self._ip("route", "flush", "dev", iname, check=False)
+        # Clear all IPv4/v6 routing rules associated with interface number (the
+        # rule table number is set to the interface number in configure()).
+        # ip rule del can't flush all rules at once, so run until both returncodes
+        # are non-zero.
+        while (
+            not
+            self._ip("rule", "del", "table", inum, check=False).returncode
+            or not
+            self._ip("-6", "rule", "del", "table", inum, check=False).returncode
+        ):
+            continue
         self.vips = []
 
     def destroy(self):
@@ -490,7 +498,8 @@ def vici_uri(vici_socket: str) -> str:
 
 
 def strongswan_conf(vici_socket: str, plugins: list[str], aka: AkaBackend,
-                    loglevel: int, ifname: str) -> str:
+                    loglevel: int, ifname: str, cbs_ifname: str,
+                    dns_install_file: str) -> str:
     # Windows: IKEEXT holds 500/4500, so IKE uses random local ports (the
     # ePDG's stay 500/4500); kernel-libipsec names its Wintun adapter.
     windows = f"""\
@@ -502,6 +511,16 @@ def strongswan_conf(vici_socket: str, plugins: list[str], aka: AkaBackend,
       tun_name = {ifname}
     }}
 """ if WINDOWS else ""
+    resolve_install = f"""\
+    resolve {{
+        load = yes
+        resolvconf {{
+            # resolve plugin sucks and won't let you write nameservers to a
+            # file if /sbin/resolvectl is present. It does let you specifify
+            # the resolvectl executable, so we can tee into a file instead:
+            path = /bin/sh -c 'tee {dns_install_file}'
+        }}
+""" if dns_install_file else ""
     return f"""\
 charon {{
   load_modular = no
@@ -519,6 +538,7 @@ charon {{
         {CONN} = yes
       }}
     }}
+{resolve_install}    }}
     {aka.settings()}  }}
   filelog {{
     stderr {{
@@ -835,8 +855,8 @@ def epdg_addrs(epdg: str, family: str) -> list[str]:
 
 def connection(epdg: str, identity: str, remote_id: str, remote_auth: str,
                bundle: dict, encap: bool = True,
-               family: str = "any") -> dict:
-    return {CONN: {
+               family: str = "any", cbs_apn: str = "") -> dict:
+    ims_template = {
         "version": "2",
         # Always carry ESP in UDP 4500, like phones do. Without a NAT (e.g.
         # IPv6) charon would send raw ESP (IP protocol 50), which home
@@ -866,7 +886,22 @@ def connection(epdg: str, identity: str, remote_id: str, remote_auth: str,
             "dpd_action": "clear",
             "close_action": "none",
         }},
-    }}
+    }
+    ims_conn = copy.deepcopy(ims_template)
+    if cbs_apn:
+        cbs_conn = copy.deepcopy(ims_template)
+        cbs_conn["children"][CBS_CHILD] = (
+            cbs_conn["children"].pop(CHILD)
+        )
+        cbs_conn["children"][CBS_CHILD]["if_id_in"] = hex(CBS_IF_ID)
+        cbs_conn["children"][CBS_CHILD]["if_id_out"] = hex(CBS_IF_ID)
+        cbs_conn["remote"]["id"] = cbs_apn
+        # Only do IPv4 for now; it seems like majority of MMS Pushes are located
+        # at an IPv4 host, and NekoIMS doesn't have the capability to dial on
+        # demand.
+        cbs_conn["vips"] = ["0.0.0.0"]
+        return {CONN: ims_conn, CBS_CONN: cbs_conn}
+    return {CONN: ims_conn}
 
 
 P_CSCF_RE = re.compile(r"received P-CSCF server IP (\S+)")
@@ -876,7 +911,8 @@ EAP_ONLY_RE = re.compile(r"constraint requires public key authentication, "
                          r"but EAP was used")
 
 
-def initiate(session, logs: list[str] | None = None) -> list[str]:
+def initiate(session, logs: list[str] | None = None,
+             init_cbs: bool = False) -> list[str]:
     """Bring the tunnel up; returns the P-CSCFs charon logged on the way.
     The log lines go to logs too, for a look after a failure."""
     pcscfs = []
@@ -888,13 +924,20 @@ def initiate(session, logs: list[str] | None = None) -> list[str]:
         m = P_CSCF_RE.search(line)
         if m and m.group(1) not in pcscfs:
             pcscfs.append(m.group(1))
+
+    # CBS APN doesn't have P-CSCFs, just initialize.
+    if init_cbs:
+        for msg in session.initiate({"child": CBS_CHILD, "ike": CBS_CONN,
+                          "timeout": "30000", "loglevel": "1"}):
+            pass
+
     return pcscfs
 
 
-def local_vips(session) -> list[str]:
-    for sa in session.list_sas({"ike": CONN}):
-        if CONN in sa:
-            return [s(v) for v in sa[CONN].get("local-vips", [])]
+def local_vips(session, conn) -> list[str]:
+    for sa in session.list_sas({"ike": conn}):
+        if conn in sa:
+            return [s(v) for v in sa[conn].get("local-vips", [])]
     return []
 
 
@@ -983,11 +1026,17 @@ def main():
     ap.add_argument("--mnc-len", type=int, choices=(2, 3), default=None,
                     help="MNC digits in the IMSI (default: 3 for NANP, else 2)")
     ap.add_argument("--apn", default=None, help="APN (default: bundle or ims)")
+    ap.add_argument("--cbs-apn", default="",
+                    help="Carrier branded services (e.g.) MMS APN")
     ap.add_argument("--remote-id", default=None,
                     help="IDr to send (default: bundle APN)")
     ap.add_argument("--idr-key-id", action="store_true",
                     help="Send RFC 7296 IDr payload as ID_KEY_ID instead of "
-                         "default ID_FQDN.")
+                         "default ID_FQDN")
+    ap.add_argument("--dns-install-file", default=None,
+                    help="File to install received DNS servers to in "
+                         "resolv.conf format, /etc/netns/(netns)/resolv.conf "
+                         "default if using netns, else none.")
     ap.add_argument("--no-encap", action="store_true",
                     help="send raw ESP when there is no NAT instead of "
                          "always encapsulating it in UDP 4500 (not on "
@@ -1009,6 +1058,9 @@ def main():
                     help="reach the ePDG over this IP version only")
     ap.add_argument("--ifname", default="NekoIMS" if WINDOWS else "ims0",
                     help="tunnel interface (Windows: the Wintun adapter)")
+    # TODO: CBS for Windows
+    ap.add_argument("--cbs-ifname", default="cbs0",
+                    help="tunnel interface for CBS APN")
     ap.add_argument("--mtu", type=int, default=1400)
     ap.add_argument("--charon", default=None, help="charon binary")
     ap.add_argument("--remote", default=None, metavar="URL",
@@ -1087,15 +1139,22 @@ def main():
     epdg = args.epdg or bundle.get("epdg") or \
         f"epdg.epc.mnc{mnc.zfill(3)}.mcc{mcc}.pub.3gppnetwork.org"
     apn = args.apn or bundle.get("apn", "ims")
+    cbs_apn = args.cbs_apn or bundle.get("cbs_apn", "")
     remote_idr = args.remote_id or apn
     idr_key_id = args.idr_key_id or bundle.get("idr_key_id", False)
+    dns_install_file = (
+        args.dns_install_file
+        or (f"/etc/netns/{args.netns}/resolv.conf" if {args.netns} else "")
+    )
 
     # Set RFC 7296 ID Type for Strongswan IDr according to idr-key-id:
     # ID_FQDN if false (default), or ID_KEY_ID if true.
     if idr_key_id:
-        remote_idr=f"keyid:{remote_idr}"
+        remote_idr = f"keyid:{remote_idr}"
+        cbs_apn = f"keyid:{cbs_apn}" if cbs_apn else ""
     else:
-        remote_idr=f"fqdn:{remote_idr}"
+        remote_idr = f"fqdn:{remote_idr}"
+        cbs_apn = f"fqdn:{cbs_apn}" if cbs_apn else ""
 
     identity = nai(imsi, mcc, mnc)
     log(f"IMSI {imsi}, identity {identity}, ePDG {epdg}, APN {apn}")
@@ -1127,19 +1186,23 @@ def main():
 
     with open(conf, "w") as f:
         f.write(strongswan_conf(vici_socket, plugins, aka, args.loglevel,
-                                args.ifname))
+                                args.ifname, args.cbs_ifname, dns_install_file))
 
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     if WINDOWS:
         signal.signal(signal.SIGBREAK, lambda *_: sys.exit(0))
         tunnel = WintunTunnel(args.ifname, args.mtu)
     else:
-        tunnel = Tunnel(args.netns, args.ifname, args.mtu)
+        tunnel = Tunnel(args.netns, args.ifname, args.mtu, IF_ID)
+        cbs_tunnel = Tunnel(args.netns, args.cbs_ifname, args.mtu, CBS_IF_ID)
+
     charon = Charon(charon_bin, conf, vici_socket, log_file)
     try:
         aka.start()
         tunnel.create()
+        cbs_tunnel.create()
         charon.start()
+        # TODO: CBS for Windows
         if WINDOWS:
             tunnel.setup()
 
@@ -1158,14 +1221,15 @@ def main():
             cmd.load_conn(connection(epdg, identity, remote_idr,
                                      remote_auth, bundle,
                                      encap=not args.no_encap,
-                                     family=args.epdg_family))
+                                     family=args.epdg_family,
+                                     cbs_apn=cbs_apn))
         load_conn()
 
         events = charon.session()
         while True:
             logs = []
             try:
-                pcscfs = initiate(cmd, logs)
+                pcscfs = initiate(cmd, logs, (True if cbs_apn else False))
             except Exception as e:  # vici.exception.CommandException
                 log(f"initiate failed: {e}")
                 charon.check()
@@ -1182,20 +1246,45 @@ def main():
                 time.sleep(args.retry)
                 continue
 
-            vips = local_vips(cmd)
+            ims_vips = local_vips(cmd, CONN)
+            cbs_vips = local_vips(cmd, CBS_CONN)
+            # If CBS VIPs are only of one type, prioritize nameservers of the
+            # same family, so DNS lookups don't get hung on nameservers of the
+            # other family.
+            if dns_install_file and cbs_vips:
+                with open(dns_install_file, "r", encoding="utf-8") as f:
+                    nameservers = f.readlines()
+                cbs_vips_v4 = [v4 for v4 in cbs_vips if "." in v4]
+                cbs_vips_v6 = [v6 for v6 in cbs_vips if ":" in v6]
+                if bool(cbs_vips_v4) ^ bool(cbs_vips_v6):
+                    family_delimiter = '.' if cbs_vips_v4 else ":"
+                    nameservers_filtered = (
+                        ns for ns in nameservers if family_delimiter in ns
+                    )
+                    with open(dns_install_file, "w", encoding="utf-8") as f:
+                        f.writelines(f"{ns}" for ns in nameservers_filtered)
+
             if bundle.get("pcscf_match_family", False):
                 pcscfs = tunnel_family_first(pcscfs, vips)
+            # TODO: CBS for Windows
             if WINDOWS:
                 tunnel.configure(vips, pcscfs)
             else:
-                tunnel.configure(vips)
+                tunnel.configure(ims_vips)
+                cbs_tunnel.configure(cbs_vips, try_default=True)
             write_state(state_path, {"netns": args.netns,
                                      "ifname": args.ifname,
-                                     "vips": vips, "pcscf": pcscfs,
+                                     "ims_vips": ims_vips, "pcscf": pcscfs,
+                                     "cbs_vips": (
+                                         cbs_vips if cbs_vips else "N/A"
+                                     ),
                                      "epdg": epdg, "imsi": imsi})
             write_pcscf(pcscf_path, pcscfs)
-            log(f"tunnel up: {args.netns or '-'}/{args.ifname} "
-                f"{' '.join(vips)}")
+            log(f"ims tunnel up: {args.netns or '-'}/{args.ifname} "
+                f"{' '.join(ims_vips)}")
+            if cbs_vips:
+                log(f"cbs tunnel up: {args.netns or '-'}/{args.cbs_ifname} "
+                    f"{' '.join(cbs_vips)}")
             for p in pcscfs:
                 print(f"PCSCF={p}", flush=True)
 
@@ -1207,6 +1296,7 @@ def main():
                 raise
             log("tunnel down")
             tunnel.unconfigure()
+            cbs_tunnel.unconfigure()
             write_state(state_path, None)
             write_pcscf(pcscf_path, None)
             if not args.retry:
@@ -1224,6 +1314,7 @@ def main():
         charon.stop()
         aka.stop()
         tunnel.destroy()
+        cbs_tunnel.destroy()
         write_state(state_path, None)
         write_pcscf(pcscf_path, None)
         for path in (conf, vici_socket):
