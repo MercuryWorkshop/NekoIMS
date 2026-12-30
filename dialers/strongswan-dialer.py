@@ -1160,6 +1160,12 @@ def main():
         or (f"/etc/netns/{args.netns}/resolv.conf" if {args.netns} else "")
     )
 
+    # Make/touch DNS install file and directories (/etc/netns/ims/resolv.conf
+    # doesn't exist by default, strongswan will fail to install nameservers.)
+    if dns_install_file:
+        os.makedirs(os.path.dirname(dns_install_file), exist_ok=True)
+        with open(dns_install_file, "a") as _: pass
+
     # Set RFC 7296 ID Type for Strongswan IDr according to idr-key-id:
     # ID_FQDN if false (default), or ID_KEY_ID if true.
     if idr_key_id:
