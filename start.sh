@@ -46,7 +46,7 @@ DIAL_TIMEOUT=90
 QMI_TIMEOUT=180  # includes the modem's reboot when its USB layout changes
 
 SIM=auto READER= MODEM= CONFIG= REMOTE= CHARON= REBUILD=0 WATCH=0
-QMI=0 APN= APN_DATA=
+QMI=0 APN= APN_DATA= CBS=
 NEKOIMS_ARGS=()
 SUDO_ARGS=()  # our arguments minus --rebuild, for the re-run under sudo
 for a in "$@"; do [ "$a" = --rebuild ] || SUDO_ARGS+=("$a"); done
@@ -65,6 +65,7 @@ while [ $# -gt 0 ]; do
 		--config)	CONFIG=${2:?}; shift ;;
 		--remote)	REMOTE=${2:?}; shift ;;
 		--charon)	CHARON=${2:?}; shift ;;
+		--dial_cbs|--dial-cbs) CBS=1 ;;
 		--rebuild)	REBUILD=1 ;;
 		--watch)	WATCH=1 ;;
 		--)			shift; NEKOIMS_ARGS=("$@"); break ;;
@@ -283,6 +284,9 @@ if [ "$QMI" = 0 ]; then
 		DIAL_ARGS+=(--charon "$CHARON")
 	else
 		DIAL_ARGS+=(--remote "${REMOTE:-$REMOTE_DEFAULT}")
+	fi
+	if [ -n "$CBS" ]; then
+		DIAL_ARGS+=(--dial-cbs)
 	fi
 	DIAL_LOG=$RUN_DIR/dialer.log
 	rm -f "$PCSCF_FILE"

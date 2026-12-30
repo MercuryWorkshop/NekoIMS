@@ -519,6 +519,9 @@ def strongswan_conf(vici_socket: str, plugins: list[str], aka: AkaBackend,
             # file if /sbin/resolvectl is present. It does let you specifify
             # the resolvectl executable, so we can tee into a file instead:
             path = /bin/sh -c 'tee {dns_install_file}'
+            # (since we initialize CBS second, tee also lets us overwrite the
+            # nameservers from the IMS SA which don't have any significance.)
+
         }}
 """ if dns_install_file else ""
     return f"""\
@@ -1036,6 +1039,8 @@ def main():
     ap.add_argument("--apn", default=None, help="APN (default: bundle or ims)")
     ap.add_argument("--cbs-apn", default="",
                     help="Carrier branded services (e.g.) MMS APN")
+    ap.add_argument("--dial-cbs", action="store_true",
+                    help="Dial the carrier's CBS APN alongside IMS")
     ap.add_argument("--remote-id", default=None,
                     help="IDr to send (default: bundle APN)")
     ap.add_argument("--idr-key-id", action="store_true",
@@ -1163,6 +1168,11 @@ def main():
     else:
         remote_idr = f"fqdn:{remote_idr}"
         cbs_apn = f"fqdn:{cbs_apn}" if cbs_apn else ""
+
+    if args.dial_cbs and not cbs_apn:
+        sys.exit("CBS dialing requested but no CBS APN was provided")
+    if not args.dial_cbs:
+        cbs_apn = ""
 
     identity = nai(imsi, mcc, mnc)
     log(f"IMSI {imsi}, identity {identity}, ePDG {epdg}, APN {apn}")
