@@ -1295,7 +1295,7 @@ def main():
             if WINDOWS:
                 tunnel.configure(vips, pcscfs)
             else:
-                tunnel.configure(ims_vips)
+                tunnel.configure(ims_vips, try_default=not args.dial_cbs)
                 cbs_tunnel.configure(cbs_vips, try_default=True)
 
             cbs_kvps = {}
