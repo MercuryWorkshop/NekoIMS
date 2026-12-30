@@ -1259,6 +1259,7 @@ def main():
             # If CBS VIPs are only of one type, prioritize nameservers of the
             # same family, so DNS lookups don't get hung on nameservers of the
             # other family.
+            nameservers_filtered = []
             if dns_install_file and cbs_vips:
                 with open(dns_install_file, "r", encoding="utf-8") as f:
                     nameservers = f.readlines()
@@ -1266,9 +1267,9 @@ def main():
                 cbs_vips_v6 = [v6 for v6 in cbs_vips if ":" in v6]
                 if bool(cbs_vips_v4) ^ bool(cbs_vips_v6):
                     family_delimiter = '.' if cbs_vips_v4 else ":"
-                    nameservers_filtered = (
+                    nameservers_filtered = [
                         ns for ns in nameservers if family_delimiter in ns
-                    )
+                    ]
                     with open(dns_install_file, "w", encoding="utf-8") as f:
                         f.writelines(f"{ns}" for ns in nameservers_filtered)
 
@@ -1280,12 +1281,22 @@ def main():
             else:
                 tunnel.configure(ims_vips)
                 cbs_tunnel.configure(cbs_vips, try_default=True)
+
+            cbs_kvps = {}
+            ns_hosts = [host.split()[1] for host in nameservers_filtered]
+            cbs_kvps.update(
+                {"cbs_vips": [vip for vip in cbs_vips]}
+                if cbs_vips else {}
+            )
+            cbs_kvps.update(
+                {"cbs_nameservers": [host for host in ns_hosts]}
+                if ns_hosts else {}
+            )
             write_state(state_path, {"netns": args.netns,
                                      "ifname": args.ifname,
-                                     "ims_vips": ims_vips, "pcscf": pcscfs,
-                                     "cbs_vips": (
-                                         cbs_vips or "N/A"
-                                     ),
+                                     "ims_vips": ims_vips,
+                                     **cbs_kvps,
+                                     "pcscf": pcscfs,
                                      "epdg": epdg, "imsi": imsi})
             write_pcscf(pcscf_path, pcscfs)
             log(f"ims tunnel up: {args.netns or '-'}/{args.ifname} "
